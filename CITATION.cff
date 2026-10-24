@@ -1,0 +1,29 @@
+cff-version: 1.2.0
+message: "If you use SegmentAnyTreeV2, please cite the paper below."
+title: "SegmentAnyTreeV2"
+type: software
+license: MIT
+repository-code: "https://github.com/maciekwielgosz/SegmentAnyTreeV2"
+authors:
+  - family-names: Wielgosz
+    given-names: Maciej
+    affiliation: "Norwegian Institute of Bioeconomy Research (NIBIO); AGH University of Krakow"
+  - family-names: Puliti
+    given-names: Stefano
+    affiliation: "Norwegian Institute of Bioeconomy Research (NIBIO)"
+  - family-names: Astrup
+    given-names: Rasmus
+    affiliation: "Norwegian Institute of Bioeconomy Research (NIBIO)"
+preferred-citation:
+  type: article
+  title: "SegmentAnyTreeV2: Scaling Transformer-Based Tree Instance Segmentation Across Sensors, Platforms, and Forests"
+  authors:
+    - family-names: Wielgosz
+      given-names: Maciej
+    - family-names: Puliti
+      given-names: Stefano
+    - family-names: Astrup
+      given-names: Rasmus
+  journal: "ISPRS Journal of Photogrammetry and Remote Sensing"
+  year: 2026
+  notes: "Under review; volume, pages and DOI to be added on publication."

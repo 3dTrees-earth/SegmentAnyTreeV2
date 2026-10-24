@@ -1,0 +1,88 @@
+"""Model construction and single-window prediction for the Pointcept-based SegmentAnyTreeV2 network."""
+from __future__ import annotations
+
+import importlib.util
+import sys
+from pathlib import Path
+from typing import Dict
+
+import numpy as np
+import torch
+
+REPO = Path(__file__).resolve().parents[1]
+# use an already importable pointcept if there is one; else the repository's own copy
+if importlib.util.find_spec("pointcept") is None and str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+
+
+def _patch_fps_float():
+    """torch_cluster.fps needs float32 input; the ISA embedding may be half precision under autocast."""
+    try:
+        import torch_cluster
+        if not getattr(torch_cluster, "_satv2_patched", False):
+            _fps = torch_cluster.fps
+            torch_cluster.fps = lambda src, *a, **k: _fps(src.float(), *a, **k)
+            torch_cluster._satv2_patched = True
+    except ImportError:
+        pass
+
+
+def build_from_config(config_path: str, overrides: Dict | None = None, flash: bool = True):
+    """Build the network from a training config. flash=False disables flash attention in the backbone
+    (needed when flash-attn is not installed; results then differ slightly from the paper)."""
+    from pointcept.models import build_model
+    from pointcept.utils.config import Config
+    _patch_fps_float()
+    cfg = Config.fromfile(config_path)
+    if overrides:
+        for k, v in overrides.items():
+            # dotted keys into cfg.model
+            node = cfg.model
+            parts = k.split(".")
+            for p in parts[:-1]:
+                node = node[p]
+            node[parts[-1]] = v
+    if not flash:
+        cfg.model.backbone.enable_flash = False
+    return build_model(cfg.model), cfg
+
+
+def load_model(config_path: str, checkpoint: str, device: str = "cuda", overrides: Dict | None = None,
+               flash: bool = True, strict: bool = True):
+    """Build the network and load weights. The checkpoint may be a plain state dict (released weights) or a
+    training checkpoint with a 'state_dict' entry."""
+    model, cfg = build_from_config(config_path, overrides, flash=flash)
+    sd = torch.load(checkpoint, map_location="cpu", weights_only=False)
+    sd = sd.get("state_dict", sd)
+    sd = {(k[7:] if k.startswith("module.") else k): v for k, v in sd.items()}
+    missing, unexpected = model.load_state_dict(sd, strict=False)
+    if missing or unexpected:
+        msg = f"weights do not match the config: {len(missing)} missing, {len(unexpected)} unexpected keys " \
+              f"(e.g. {(missing or unexpected)[:3]})"
+        if strict:
+            raise RuntimeError(msg)
+        print("[load_model] " + msg)
+    model = model.to(device).eval()
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+    return model, cfg
+
+
+@torch.no_grad()
+def predict_window(model, coord: np.ndarray, grid_size: float, device="cuda", amp_dtype=torch.bfloat16,
+                   amp: bool = True):
+    """Run the model on one cylinder window.
+
+    coord: (N,3) float32, already shifted (xy centred, z min 0).
+    Returns dict with seg_logits (N,3) float32, mask_logits (Q,N) float32, scores (Q,) float32 (sigmoid).
+    """
+    c = torch.from_numpy(coord).to(device, non_blocking=True)
+    g = torch.div(c - c.min(0)[0], grid_size, rounding_mode="floor").int()
+    inp = {"coord": c, "grid_coord": g, "feat": c, "offset": torch.tensor([c.shape[0]], device=device)}
+    with torch.autocast(device_type="cuda", dtype=amp_dtype, enabled=amp):
+        out = model.predict(inp)
+    return {
+        "seg_logits": out["seg_logits"].float(),
+        "mask_logits": out["mask_logits"].float(),
+        "scores": torch.sigmoid(out["score_logits"].float()),
+    }
