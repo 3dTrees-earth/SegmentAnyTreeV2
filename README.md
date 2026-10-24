@@ -366,9 +366,10 @@ If you use SegmentAnyTreeV2, please cite:
 @article{wielgosz2026segmentanytreev2,
   title   = {SegmentAnyTreeV2: Scaling Transformer-Based Tree Instance Segmentation Across Sensors, Platforms, and Forests},
   author  = {Wielgosz, Maciej and Puliti, Stefano and Astrup, Rasmus},
-  journal = {ISPRS Journal of Photogrammetry and Remote Sensing},
+  journal = {arXiv preprint arXiv:2606.08206},
   year    = {2026},
-  note    = {under review}
+  doi     = {10.48550/arXiv.2606.08206},
+  url     = {https://arxiv.org/abs/2606.08206}
 }
 ```
 

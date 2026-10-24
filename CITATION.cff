@@ -24,6 +24,8 @@ preferred-citation:
       given-names: Stefano
     - family-names: Astrup
       given-names: Rasmus
-  journal: "ISPRS Journal of Photogrammetry and Remote Sensing"
+  journal: "arXiv preprint arXiv:2606.08206"
   year: 2026
-  notes: "Under review; volume, pages and DOI to be added on publication."
+  doi: "10.48550/arXiv.2606.08206"
+  url: "https://arxiv.org/abs/2606.08206"
+  notes: "Preprint; the journal reference will replace it on publication."
