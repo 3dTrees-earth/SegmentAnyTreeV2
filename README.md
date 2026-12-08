@@ -1,3 +1,28 @@
+> **3Dtrees fork.** This is the [3Dtrees](https://3dtrees.earth) fork of
+> [SmartForest-no/SegmentAnyTreeV2](https://github.com/SmartForest-no/SegmentAnyTreeV2) (NIBIO, MIT licence), used as
+> the 3Dtrees tool **SegmentAnyTree v2.0.0**. The model, weights and results are the authors'; please cite their paper
+> (below). What the fork adds:
+>
+> - **Same model, faster and smaller.** Inference runs the same weights, architecture and per-layer math, but about
+>   1.5× faster with 5× less GPU memory (FOR-instanceV2, 10 test plots on an RTX A6000: 1076 → 728 s, peak 36.7 →
+>   7.4 GiB), and it fits a 16 GB Tesla T4 without flash-attn. Each change is an environment switch, on by default:
+>   `SATV2_OPT_FPS`, `SATV2_OPT_ATTN_CHUNK`, `SATV2_OPT_DEC_QCHUNK`, `SATV2_OPT_TREE_ONLY_MASKS`,
+>   `SATV2_OPT_LEAN_EXTRACT`, `SATV2_OPT_SKIP_UNUSED`, `SATV2_OPT_FUSION`; set one to `0` for the original code
+>   path. Results stay within the model's own run-to-run noise.
+> - **flash-attn chosen automatically**: used when the GPU supports it (compute capability 8.0+), otherwise the
+>   chunked fp32 attention runs, e.g. on a T4.
+> - **3Dtrees command line and image**: `ghcr.io/3dtrees-earth/segmentanytreev2:<version>` (Docker) and
+>   `oras://ghcr.io/3dtrees-earth/segmentanytreev2:<version>-sif` (Apptainer), weights included, built on each release.
+>
+> ```bash
+> docker run --gpus all -v $PWD:/data ghcr.io/3dtrees-earth/segmentanytreev2:2.0.0 \
+>     python /src/run.py --dataset-path /data/plot.laz --output-dir /data/out    # --weights v2, --tta
+> ```
+>
+> writes `out/plot_segmentanytreev2.laz` (all input attributes plus `PredInstance_SATv2`, tree id, 0 = no tree, and
+> `PredSemantic_SATv2`, 0 ground / 1 wood / 2 leaf) and `out/plot_trees.csv`. Exit code 2 = input refused,
+> 3 = no CUDA GPU.
+
 # SegmentAnyTreeV2
 
 **Individual tree and semantic segmentation of forest laser scanning point clouds, across sensors and platforms.**
