@@ -78,7 +78,8 @@ def main(argv=None) -> int:
 
     t0 = time.time()
     flash = flash_supported() and not a.no_flash
-    gpu = torch.cuda.get_device_name(0)
+    cc = torch.cuda.get_device_capability(0)
+    gpu = f"{torch.cuda.get_device_name(0)} (compute capability {cc[0]}.{cc[1]})"
     print(f"SegmentAnyTreeV2 {VERSION}: {src.name}, {n:,} points, weights {a.weights}, "
           f"{'4-rotation TTA' if a.tta else 'single pass'}, {gpu}, flash-attn {'on' if flash else 'off'}", flush=True)
     model, _ = load_model(str(REPO / "configs" / "segmentanytreev2_forinstance_v3.py"),

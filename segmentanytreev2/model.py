@@ -16,10 +16,11 @@ if importlib.util.find_spec("pointcept") is None and str(REPO) not in sys.path:
 
 
 def flash_supported() -> bool:
-    """flash-attn 2 is installed and the GPU can run it (compute capability 8.0 or newer; a Tesla T4 is 7.5)."""
+    """flash-attn 2 is installed and has kernels for the GPU: compute capability 8.0 to 9.x (Ampere, Ada, Hopper).
+    Volta (7.0), Turing (7.5, Tesla T4) and Blackwell (10.0, 12.0) run the chunked fp32 attention instead."""
     if importlib.util.find_spec("flash_attn") is None or not torch.cuda.is_available():
         return False
-    return torch.cuda.get_device_capability(0) >= (8, 0)
+    return (8, 0) <= torch.cuda.get_device_capability(0) < (10, 0)
 
 
 def _patch_fps_float():

@@ -9,8 +9,9 @@
 >   `SATV2_OPT_FPS`, `SATV2_OPT_ATTN_CHUNK`, `SATV2_OPT_DEC_QCHUNK`, `SATV2_OPT_TREE_ONLY_MASKS`,
 >   `SATV2_OPT_LEAN_EXTRACT`, `SATV2_OPT_SKIP_UNUSED`, `SATV2_OPT_FUSION`; set one to `0` for the original code
 >   path. Results stay within the model's own run-to-run noise.
-> - **flash-attn chosen automatically**: used when the GPU supports it (compute capability 8.0+), otherwise the
->   chunked fp32 attention runs, e.g. on a T4.
+> - **Runs on every current NVIDIA data-centre GPU**: V100, T4, A100, A40/A6000, L40S, H100/H200 and Blackwell
+>   (compute capability 7.0 to 12.0; PyTorch 2.8 with CUDA 12.8, a build gate checks every compiled extension).
+>   flash-attn is used on compute capability 8.0 to 9.x; elsewhere the chunked fp32 attention runs.
 > - **3Dtrees command line and image**: `ghcr.io/3dtrees-earth/segmentanytreev2:<version>` (Docker) and
 >   `oras://ghcr.io/3dtrees-earth/segmentanytreev2:<version>-sif` (Apptainer), weights included, built on each release.
 >
