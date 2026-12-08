@@ -1,0 +1,99 @@
+name: Build and push the 3Dtrees image on release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: 3dtrees-earth/segmentanytreev2
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Free disk space (CUDA, PyTorch and the weights need about 20 GB)
+        run: |
+          sudo rm -rf /opt/hostedtoolcache /opt/google/chrome /opt/microsoft /opt/pipx /usr/local/julia* \
+            /usr/local/lib/android /usr/local/lib/node_modules /usr/local/share/chromium \
+            /usr/local/share/powershell /usr/share/dotnet /usr/share/swift
+          docker system prune -af
+          df -h /
+
+      - name: Check out the repository with the LFS weights
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Verify the weights
+        run: |
+          echo "045e1ee817257f04592ee6857da6d1860ff9bb5e640b8b8f91c3184f2b1e7fb0  weights/segmentanytreev2_forinstance_v3.pth" | sha256sum -c -
+          echo "a213fa542980d82af4a7f069e15231aee8f797828f201052f706c10639ed1317  weights/segmentanytreev2_forinstance_v2.pth" | sha256sum -c -
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to the GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=ref,event=branch
+
+      - name: Build and push the image
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          load: false
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+      - name: Smoke test (no GPU on the runner)
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.build.outputs.digest }}
+        run: docker run --rm "$IMAGE" python /src/run.py --version
+
+      # Singularity image for Galaxy: Galaxy pulls oras://...:<version>-sif; Docker stays for local use.
+      - name: Free the Docker cache before the SIF build
+        if: github.event_name == 'release'
+        run: docker system prune -af && df -h /
+
+      - name: Set up Apptainer
+        if: github.event_name == 'release'
+        uses: eWaterCycle/setup-apptainer@v3
+        with:
+          apptainer-version: 1.5.4
+
+      - name: Build the SIF from the pushed digest and push it via ORAS
+        if: github.event_name == 'release'
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          echo "$GHCR_TOKEN" | apptainer registry login -u "$ACTOR" --password-stdin docker://ghcr.io
+          echo "$GHCR_TOKEN" | apptainer registry login -u "$ACTOR" --password-stdin oras://ghcr.io
+          export APPTAINER_TMPDIR="$RUNNER_TEMP/apptainer" APPTAINER_CACHEDIR="$RUNNER_TEMP/apptainer-cache"
+          mkdir -p "$APPTAINER_TMPDIR" "$APPTAINER_CACHEDIR"
+          apptainer build tool.sif "docker://${IMAGE}@${DIGEST}"
+          apptainer exec --cleanenv --contain tool.sif python /src/run.py --version
+          apptainer push tool.sif "oras://${IMAGE}:${VERSION}-sif"
+          echo "SIF: oras://${IMAGE}:${VERSION}-sif ($(du -h tool.sif | cut -f1), from ${DIGEST})" >> "$GITHUB_STEP_SUMMARY"
