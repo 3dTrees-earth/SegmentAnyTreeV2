@@ -17,6 +17,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import List, Tuple
 
+import os
+
 import numpy as np
 import torch
 
@@ -25,6 +27,21 @@ from segmentanytreev2.model import predict_window
 from segmentanytreev2.postprocess import WindowCandidates, extract_window_candidates
 from segmentanytreev2.rank import consensus
 from segmentanytreev2.voxel import VoxelScene, window_centers, window_members
+
+
+_OVERLAP = os.environ.get("SATV2_OPT_OVERLAP", "0") == "1"
+_POOL = None
+
+
+def _pool():
+    global _POOL
+    if _POOL is None:
+        from concurrent.futures import ThreadPoolExecutor
+        _POOL = ThreadPoolExecutor(max_workers=int(os.environ.get("SATV2_OPT_THREADS", "8")))
+    return _POOL
+
+
+_EMPTY_CACHE_GIB = float(os.environ.get("SATV2_OPT_EMPTY_CACHE_GIB", "0"))  # SATv2-opt: free cache above this slack
 
 
 @dataclass
@@ -101,11 +118,18 @@ def window_candidates(model, vs: VoxelScene, s: InferenceSettings, amp_dtype=tor
             wc = extract_window_candidates(
                 wi * 100 + int(rot // 1) % 100, m, local, center_local, s.radius, pred["mask_logits"],
                 pred["scores"], seg_pred, vs.counts[m], score_min=s.score_min, nms_iou=s.nms_iou,
-                mask_thr=s.mask_thr, boundary_margin=s.boundary_margin)
+                mask_thr=s.mask_thr, boundary_margin=s.boundary_margin, tree_idx=pred.get("tree_idx"))
+            if _OVERLAP and hasattr(wc, "run"):
+                wc = _pool().submit(wc.run)   # SATv2-opt: CPU half overlaps the next window's GPU work
             cands.append(wc)
             n_win += 1
+            del pred, seg_logits
+            if _EMPTY_CACHE_GIB > 0 and torch.cuda.is_available() and \
+                    torch.cuda.memory_reserved() - torch.cuda.memory_allocated() > _EMPTY_CACHE_GIB * 2 ** 30:
+                torch.cuda.empty_cache()   # SATv2-opt: return cached blocks between windows
     if torch.cuda.is_available():
         torch.cuda.synchronize()
+    cands = [c.result() if hasattr(c, "result") else c for c in cands]   # window order is kept
     return cands, sem_acc, n_win
 
 

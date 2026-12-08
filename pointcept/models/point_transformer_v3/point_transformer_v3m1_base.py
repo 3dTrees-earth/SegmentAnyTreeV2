@@ -8,6 +8,7 @@ Please cite our work if the code is helpful to you.
 from functools import partial
 from addict import Dict
 import math
+import os
 import torch
 import torch.nn as nn
 import spconv.pytorch as spconv
@@ -21,6 +22,8 @@ except ImportError:
 
 from pointcept.models.point_prompt_training import PDNorm
 from pointcept.models.builder import MODELS
+
+_ATTN_CHUNK = int(os.environ.get("SATV2_OPT_ATTN_CHUNK", "64"))  # SATv2-opt: patches per attention block without flash (0 = all at once)
 from pointcept.models.utils.misc import offset2bincount
 from pointcept.models.utils.structure import Point
 from pointcept.models.modules import PointModule, PointSequential
@@ -196,14 +199,28 @@ class SerializedAttention(PointModule):
             if self.upcast_attention:
                 q = q.float()
                 k = k.float()
-            attn = (q * self.scale) @ k.transpose(-2, -1)  # (N', H, K, K)
-            if self.enable_rpe:
-                attn = attn + self.rpe(self.get_rel_pos(point, order))
-            if self.upcast_softmax:
-                attn = attn.float()
-            attn = self.softmax(attn)
-            attn = self.attn_drop(attn).to(qkv.dtype)
-            feat = (attn @ v).transpose(1, 2).reshape(-1, C)
+            if _ATTN_CHUNK > 0 and not self.enable_rpe and q.shape[0] > _ATTN_CHUNK:
+                # SATv2-opt: same per-patch math, a block of patches at a time (patches are independent)
+                outs = []
+                for i in range(0, q.shape[0], _ATTN_CHUNK):
+                    a = (q[i:i + _ATTN_CHUNK] * self.scale) @ k[i:i + _ATTN_CHUNK].transpose(-2, -1)
+                    if self.upcast_softmax:
+                        a = a.float()
+                    a = self.softmax(a)
+                    a = self.attn_drop(a).to(qkv.dtype)
+                    outs.append(a @ v[i:i + _ATTN_CHUNK])
+                    del a
+                feat = torch.cat(outs, 0).transpose(1, 2).reshape(-1, C)
+                del outs
+            else:
+                attn = (q * self.scale) @ k.transpose(-2, -1)  # (N', H, K, K)
+                if self.enable_rpe:
+                    attn = attn + self.rpe(self.get_rel_pos(point, order))
+                if self.upcast_softmax:
+                    attn = attn.float()
+                attn = self.softmax(attn)
+                attn = self.attn_drop(attn).to(qkv.dtype)
+                feat = (attn @ v).transpose(1, 2).reshape(-1, C)
         else:
             feat = flash_attn.flash_attn_varlen_qkvpacked_func(
                 qkv.half().reshape(-1, 3, H, C // H),

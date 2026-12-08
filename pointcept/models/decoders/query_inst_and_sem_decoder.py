@@ -6,6 +6,23 @@ from typing import List, Dict, Union, Optional
 
 from pointcept.models.builder import MODELS
 
+# SATv2-opt switches (3Dtrees fork; set to 0 for the original code path)
+_DEC_QCHUNK = int(os.environ.get("SATV2_OPT_DEC_QCHUNK", "50"))      # queries per attention-mask block
+_SDPA_QCHUNK = int(os.environ.get("SATV2_OPT_DEC_SDPA_CHUNK", "0"))  # queries per SDPA call (memory-saving but slow:
+# the memory-efficient kernel re-reads all keys for each block; measured 7.6x slower at 50 queries, so off by default)
+_TREE_ONLY = os.environ.get("SATV2_OPT_TREE_ONLY_MASKS", "1") == "1"  # return (Q, N_tree) masks + tree indices, no (Q, N) copy
+
+
+def _attn_mask_from(q_mask: torch.Tensor, mask_feats: torch.Tensor) -> torch.Tensor:
+    """attn_mask = sigmoid(q_mask @ mask_feats^T) < 0.5, rows that mask everything set to False.
+    The (Q, N) logits are built a block of queries at a time (same per-row math)."""
+    attn_mask = torch.empty((q_mask.shape[0], mask_feats.shape[0]), dtype=torch.bool, device=q_mask.device)
+    mt = mask_feats.transpose(0, 1)
+    for i in range(0, q_mask.shape[0], _DEC_QCHUNK):
+        attn_mask[i:i + _DEC_QCHUNK] = torch.matmul(q_mask[i:i + _DEC_QCHUNK], mt).sigmoid() < 0.5
+    attn_mask[attn_mask.all(-1)] = False
+    return attn_mask.detach()
+
 
 class _CrossAttnBlock(nn.Module):
     def __init__(self, d_model: int, nhead: int, dropout: float = 0.0, ffn_mult: int = 4):
@@ -43,6 +60,12 @@ class _CrossAttnBlock(nn.Module):
         qp = qp.view(B, Q, h, d // h).transpose(1, 2)
         kp = kp.view(B, N, h, d // h).transpose(1, 2)
         vp = vp.view(B, N, h, d // h).transpose(1, 2)
+        if _SDPA_QCHUNK > 0 and attn_mask is not None and Q > _SDPA_QCHUNK and N > 0 and not mha.training:
+            # SATv2-opt: each query row attends independently; same SDPA call on a block of query rows
+            out = torch.cat([F.scaled_dot_product_attention(
+                qp[:, :, i:i + _SDPA_QCHUNK], kp, vp, attn_mask=(~attn_mask[i:i + _SDPA_QCHUNK]).view(1, 1, -1, N))
+                for i in range(0, Q, _SDPA_QCHUNK)], dim=2)
+            return mha.out_proj(out.transpose(1, 2).reshape(B, Q, d))
         mask = None
         if attn_mask is not None:
             mask = (~attn_mask).view(1, 1, Q, N)  # SDPA: True = attend
@@ -298,7 +321,9 @@ class QueryInstAndSemDecoder(nn.Module):
         # attn_mask = None
 
         # compute initial attention mask
-        if self.inst_use_attn_mask:
+        if self.inst_use_attn_mask and not self.training and _DEC_QCHUNK > 0:
+            attn_mask = _attn_mask_from(self.inst_mask_proj(self.inst_q_norm(q.squeeze(0))), mask_feats)
+        elif self.inst_use_attn_mask:
             q_init = self.inst_q_norm(q.squeeze(0))
             q_mask_init = self.inst_mask_proj(q_init)
             init_masks = torch.matmul(q_mask_init, mask_feats.transpose(0, 1))
@@ -314,7 +339,10 @@ class QueryInstAndSemDecoder(nn.Module):
                 q_snapshots.append(q.squeeze(0)[:max_q].detach().float().cpu())
 
             # intermediate supervision + build mask for next layer
-            if i < len(self.inst_blocks) - 1:
+            if i < len(self.inst_blocks) - 1 and not self.training and _DEC_QCHUNK > 0 and self.inst_use_attn_mask:
+                # SATv2-opt inference: only the next layer's attention mask is needed from this layer
+                attn_mask = _attn_mask_from(self.inst_mask_proj(self.inst_q_norm(q.squeeze(0))), mask_feats)
+            elif i < len(self.inst_blocks) - 1:
                 q_i = self.inst_q_norm(q.squeeze(0))      # (Q, d)
                 q_mask_i = self.inst_mask_proj(q_i)       # (Q, d)
 
@@ -360,7 +388,10 @@ class QueryInstAndSemDecoder(nn.Module):
         inst_masks_tree = torch.matmul(q_mask, mask_feats.transpose(0, 1))  # (Q, N_tree) or (Q, N)
         inst_logits = self.inst_cls_head(q)                                 # (Q, 2)
 
-        if tree_mask_full is not None:
+        if tree_mask_full is not None and _TREE_ONLY and not self.training:
+            # SATv2-opt: keep the (Q, N_tree) logits; the caller treats non-tree voxels as -100 (never in a mask)
+            inst_masks = inst_masks_tree
+        elif tree_mask_full is not None:
             N_full = int(tree_mask_full.size(0))
             tree_indices = tree_mask_full.nonzero(as_tuple=False).squeeze(-1)
             # Use -100 for non-tree points so sigmoid(-100)≈0 won't pass >=0.5 threshold

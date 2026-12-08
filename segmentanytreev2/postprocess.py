@@ -9,6 +9,14 @@ import numpy as np
 import torch
 from scipy.spatial import cKDTree
 
+import os
+
+# SATv2-opt switches (3Dtrees fork; set to 0 for the original code path)
+_LEAN = os.environ.get("SATV2_OPT_LEAN_EXTRACT", "1") == "1"         # build binary masks block-wise, no (K, N) float copy
+_SKIP_UNUSED = os.environ.get("SATV2_OPT_SKIP_UNUSED", "1") == "1"   # skip mask_prob / mask_margin (unused by fusion)
+_ROW_CHUNK = int(os.environ.get("SATV2_OPT_ROW_CHUNK", "32"))
+_DEFER_CPU = os.environ.get("SATV2_OPT_OVERLAP", "0") == "1"           # return the CPU half for a worker thread
+
 
 @dataclass
 class WindowCandidates:
@@ -62,15 +70,36 @@ def extract_window_candidates(
     nms_iou: float = 0.1,
     boundary_margin: float = 0.5,
     ground_k: int = 13,
+    tree_idx: Optional[torch.Tensor] = None,
 ) -> WindowCandidates:
-    keep = scores > score_min
-    ml = mask_logits[keep]
-    sc = scores[keep]
-    binary = ml > 0.0 if mask_thr == 0.5 else torch.sigmoid(ml) > mask_thr
-    nonempty = binary.sum(1) > 0
-    binary, sc, ml = binary[nonempty], sc[nonempty], ml[nonempty]
-    kept = mask_nms(binary, sc, nms_iou)
-    binary, sc, ml = binary[kept], sc[kept], ml[kept]
+    """tree_idx (SATv2-opt): mask_logits are (Q, N_tree) over these window voxels; every other voxel has logit -100
+    in the original (Q, N) matrix and so is in no mask. The result is the same as for the full matrix."""
+    N_full = coord_local.shape[0]
+    if _LEAN:
+        keep_idx = torch.nonzero(scores > score_min).squeeze(-1)
+        sc = scores[keep_idx]
+        rows = []
+        for i in range(0, keep_idx.numel(), _ROW_CHUNK):
+            r = mask_logits[keep_idx[i:i + _ROW_CHUNK]]
+            rows.append(r > 0.0 if mask_thr == 0.5 else torch.sigmoid(r) > mask_thr)
+            del r
+        binary = torch.cat(rows, 0) if rows else torch.zeros((0, mask_logits.shape[1]), dtype=torch.bool,
+                                                                 device=mask_logits.device)
+        del rows
+        nonempty = binary.any(1)
+        binary, sc, keep_idx = binary[nonempty], sc[nonempty], keep_idx[nonempty]
+        kept = mask_nms(binary, sc, nms_iou)
+        binary, sc, keep_idx = binary[kept], sc[kept], keep_idx[kept]
+        ml = None if _SKIP_UNUSED else mask_logits[keep_idx]
+    else:
+        keep = scores > score_min
+        ml = mask_logits[keep]
+        sc = scores[keep]
+        binary = ml > 0.0 if mask_thr == 0.5 else torch.sigmoid(ml) > mask_thr
+        nonempty = binary.sum(1) > 0
+        binary, sc, ml = binary[nonempty], sc[nonempty], ml[nonempty]
+        kept = mask_nms(binary, sc, nms_iou)
+        binary, sc, ml = binary[kept], sc[kept], ml[kept]
     P, N = binary.shape
     empty = WindowCandidates(window_id, [], np.zeros(0, np.float32), np.zeros(0, bool),
                              np.zeros(0, np.float32), np.zeros(0, np.float32), np.zeros(0, np.int64))
@@ -79,20 +108,52 @@ def extract_window_candidates(
     # per-voxel assignment: highest-score mask containing the voxel (masks are ordered by score desc)
     weighted = binary.float() * sc[:, None]
     best_val, best = weighted.max(0)
+    del weighted
     assigned = best_val > 0
-    probs = torch.sigmoid(ml.float())
-    ar = torch.arange(N, device=probs.device)
-    own_p = probs[best, ar]
-    if P >= 2:
-        top2 = probs.topk(2, dim=0).values
-        other_p = torch.where(top2[0] == own_p, top2[1], top2[0])
+    if ml is None:   # SATv2-opt: mask_prob / mask_margin are never read by the fusion
+        own_p = np.zeros(N, np.float32)
+        margin_v = np.zeros(N, np.float32)
     else:
-        other_p = torch.zeros_like(own_p)
-    own_p = own_p.cpu().numpy()
-    margin_v = (own_p - other_p.cpu().numpy())
+        probs = torch.sigmoid(ml.float())
+        ar = torch.arange(N, device=probs.device)
+        own_p = probs[best, ar]
+        if P >= 2:
+            top2 = probs.topk(2, dim=0).values
+            other_p = torch.where(top2[0] == own_p, top2[1], top2[0])
+        else:
+            other_p = torch.zeros_like(own_p)
+        own_p = own_p.cpu().numpy()
+        margin_v = (own_p - other_p.cpu().numpy())
     best = best.cpu().numpy()
     assigned = assigned.cpu().numpy()
+    if tree_idx is not None:   # back to window voxel numbering
+        ti = tree_idx.cpu().numpy()
+        b_full = np.zeros(N_full, best.dtype); b_full[ti] = best; best = b_full
+        a_full = np.zeros(N_full, bool); a_full[ti] = assigned; assigned = a_full
+        o_full = np.zeros(N_full, np.float32); o_full[ti] = own_p; own_p = o_full
+        m_full = np.zeros(N_full, np.float32); m_full[ti] = margin_v; margin_v = m_full
+        N = N_full
     sc_np = sc.cpu().numpy().astype(np.float32)
+    args = (window_id, members, coord_local, center_offset_xy, radius, seg_pred, vox_counts, boundary_margin, ground_k,
+            P, best, assigned, own_p, margin_v, sc_np)
+    if _DEFER_CPU:
+        return _CpuPart(args)
+    return _extract_cpu(*args)
+
+
+class _CpuPart:
+    """SATv2-opt (SATV2_OPT_OVERLAP): the CPU half of extract_window_candidates, run later in a worker thread."""
+    def __init__(self, args):
+        self.args = args
+
+    def run(self) -> "WindowCandidates":
+        return _extract_cpu(*self.args)
+
+
+def _extract_cpu(window_id, members, coord_local, center_offset_xy, radius, seg_pred, vox_counts, boundary_margin,
+                 ground_k, P, best, assigned, own_p, margin_v, sc_np) -> "WindowCandidates":
+    empty = WindowCandidates(window_id, [], np.zeros(0, np.float32), np.zeros(0, bool),
+                             np.zeros(0, np.float32), np.zeros(0, np.float32), np.zeros(0, np.int64))
     # group voxels by instance
     inst = np.where(assigned, best, -1)
     order = np.argsort(inst, kind="stable")

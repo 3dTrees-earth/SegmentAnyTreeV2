@@ -81,8 +81,11 @@ def predict_window(model, coord: np.ndarray, grid_size: float, device="cuda", am
     inp = {"coord": c, "grid_coord": g, "feat": c, "offset": torch.tensor([c.shape[0]], device=device)}
     with torch.autocast(device_type="cuda", dtype=amp_dtype, enabled=amp):
         out = model.predict(inp)
-    return {
+    res = {
         "seg_logits": out["seg_logits"].float(),
         "mask_logits": out["mask_logits"].float(),
         "scores": torch.sigmoid(out["score_logits"].float()),
     }
+    if out.get("tree_idx") is not None:
+        res["tree_idx"] = out["tree_idx"]
+    return res

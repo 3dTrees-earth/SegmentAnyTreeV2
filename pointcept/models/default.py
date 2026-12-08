@@ -498,7 +498,7 @@ class PTV3WithDecoder(nn.Module):
             If inst_list is None: List[(Q_i, d)] - queries only
             If inst_list provided: Tuple(queries, query_masks)
         """
-        from torch_cluster import fps
+        from segmentanytreev2.fast_fps import fps  # SATv2-opt: torch_cluster.fps unless SATV2_OPT_FPS=1
         
         num_queries = self.query_point_num
         isa_queries = []
@@ -730,6 +730,9 @@ class PTV3WithDecoder(nn.Module):
         out = {
             "seg_logits": seg_logits,
             "mask_logits": dec_out["inst_masks"][0],
+            # SATv2-opt (SATV2_OPT_TREE_ONLY_MASKS): mask_logits are (Q, N_tree) over these voxel indices
+            "tree_idx": tree_masks_list[0].nonzero(as_tuple=False).squeeze(-1)
+            if dec_out["inst_masks"][0].shape[-1] != seg_logits.shape[0] else None,
             "cls_logits": dec_out["inst_logits"][0],
             "tree_mask": tree_masks_list[0],
         }

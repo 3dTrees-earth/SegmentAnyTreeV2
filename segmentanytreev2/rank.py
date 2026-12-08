@@ -7,6 +7,8 @@ from __future__ import annotations
 
 from typing import List
 
+import os
+
 import numpy as np
 import scipy.sparse as sp
 
@@ -22,7 +24,37 @@ def flatten(cands: List[WindowCandidates], views: bool = False):
     return idx, np.asarray(win), np.asarray(score, np.float32)
 
 
+_FAST = os.environ.get("SATV2_OPT_FUSION", "1") == "1"
+LAST_OVERLAP = {}   # SATv2-opt: consensus overlap matrix, reused by fusion._pairwise for the filtered candidates
+
+
+def _threaded_gram(C: sp.csr_matrix, threads: int = 0, blocks: int = 40) -> sp.csr_matrix:
+    """C @ C.T by row blocks in threads (scipy releases the GIL). Entries are counts of shared voxels: sums of ones in
+    float32 below 2^24, so the result is identical to the serial product."""
+    from concurrent.futures import ThreadPoolExecutor
+    threads = threads or int(os.environ.get("SATV2_OPT_THREADS", "8"))
+    CT = C.T.tocsr()
+    b = np.linspace(0, C.shape[0], blocks + 1).astype(np.int64)
+    with ThreadPoolExecutor(threads) as ex:
+        parts = list(ex.map(lambda r: C[r[0]:r[1]] @ CT, zip(b[:-1], b[1:])))
+    return sp.vstack(parts).tocsr()
+
+
 def candidate_matrix(idx_list, V: int, stride: int = 1) -> sp.csr_matrix:
+    if _FAST:
+        # SATv2-opt: build the CSR directly from per-candidate offsets (same entries, no COO round trip)
+        sizes = np.fromiter((a.size for a in idx_list), np.int64, len(idx_list))
+        cols = np.concatenate(idx_list) if idx_list else np.zeros(0, np.int64)
+        ends = np.cumsum(sizes)
+        if stride > 1:
+            keep = (cols % stride) == 0
+            ck = np.concatenate([[0], np.cumsum(keep)])
+            indptr = ck[np.concatenate([[0], ends])]
+            cols = cols[keep]
+        else:
+            indptr = np.concatenate([[0], ends])
+        return sp.csr_matrix((np.ones(cols.size, np.float32), cols.astype(np.int64), indptr.astype(np.int64)),
+                             shape=(len(idx_list), V))
     rows = np.concatenate([np.full(a.size, i, np.int64) for i, a in enumerate(idx_list)]) if idx_list else np.zeros(0, np.int64)
     cols = np.concatenate(idx_list) if idx_list else np.zeros(0, np.int64)
     if stride > 1:
@@ -40,7 +72,13 @@ def consensus(cands: List[WindowCandidates], V: int, vox_xyz: np.ndarray, center
         return np.zeros(0, np.float32), win, score
     C = candidate_matrix(idx_list, V, stride)
     size = np.asarray(C.sum(1)).ravel()
-    inter = (C @ C.T).tocoo()
+    if _FAST and n > 2000:
+        inter = _threaded_gram(C)   # SATv2-opt: integer counts, exact in any order
+    else:
+        inter = (C @ C.T)
+    if _FAST:
+        LAST_OVERLAP.clear(); LAST_OVERLAP.update(inter=inter.tocsr(), size=size, n=n, stride=stride)
+    inter = inter.tocoo()
     i, j, it = inter.row, inter.col, inter.data
     union = size[i] + size[j] - it
     iou = it / np.maximum(union, 1)

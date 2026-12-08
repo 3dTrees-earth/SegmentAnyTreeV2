@@ -21,6 +21,10 @@ from scipy.spatial import cKDTree
 from segmentanytreev2.postprocess import WindowCandidates
 from segmentanytreev2.voxel import window_centers
 
+import os
+
+_FAST_HYP = os.environ.get("SATV2_OPT_FUSION", "1") == "1"   # SATv2-opt: two-pass threaded hypothesis build
+
 
 @dataclass
 class FusionParams:
@@ -43,6 +47,7 @@ class FusionParams:
 
 def _filtered(cands, rank, p):
     idx_l, view_l, r_l = [], [], []
+    _filtered.flat = []   # SATv2-opt: flat candidate index of every kept candidate
     k = 0
     for wc in cands:
         for j, a in enumerate(wc.idx):
@@ -51,7 +56,7 @@ def _filtered(cands, rank, p):
                 if wc.ground_zdiff[j] > p.ground_ratio * wc.tree_height[j] or wc.tree_height[j] < p.min_tree_height:
                     ok = False
             if ok:
-                idx_l.append(a); view_l.append(wc.window_id); r_l.append(rank[k])
+                idx_l.append(a); view_l.append(wc.window_id); r_l.append(rank[k]); _filtered.flat.append(k)
             k += 1
     return idx_l, np.asarray(view_l), np.asarray(r_l, np.float32)
 
@@ -74,7 +79,15 @@ def build_hypotheses(cands, V, vox_xyz, rank, step, radius, p: FusionParams, cac
     fkey = ("f", p.conf_thr, p.boundary_filter, p.ground_filter)
     if fkey not in cache:
         idx_l, view, r = _filtered(cands, rank, p)
-        P, size = _pairwise(idx_l, V, stride) if idx_l else (None, None)
+        from segmentanytreev2 import rank as _rank
+        ov = _rank.LAST_OVERLAP
+        if idx_l and _rank._FAST and ov.get("stride") == stride and ov.get("n") == sum(len(wc.idx) for wc in cands):
+            # SATv2-opt: the filtered candidates' overlaps are a sub-matrix of the consensus overlaps (same stride)
+            f = np.asarray(_filtered.flat, np.int64)
+            P = ov["inter"][f][:, f].tocsr()
+            size = np.maximum(ov["size"][f], 1)
+        else:
+            P, size = _pairwise(idx_l, V, stride) if idx_l else (None, None)
         cache[fkey] = (idx_l, view, r, P, size)
     idx_l, view, r, P, size = cache[fkey]
     hkey = fkey + ("h", p.tau, p.rho)
@@ -87,6 +100,10 @@ def build_hypotheses(cands, V, vox_xyz, rank, step, radius, p: FusionParams, cac
         assigned = np.zeros(len(idx_l), bool)
         centers = window_centers(vox_xyz[:, :2], step)
         tree = cKDTree(centers)
+        if _FAST_HYP:
+            hyps = _hypotheses_two_pass(order, P, size, idx_l, view, r, vox_xyz, tree, radius, n_rot, p)
+            cache[hkey] = hyps
+            return hyps
         for s_ in order:
             if assigned[s_]:
                 continue
@@ -107,6 +124,38 @@ def build_hypotheses(cands, V, vox_xyz, rank, step, radius, p: FusionParams, cac
                          "cons": float(r[mem].mean() * support)})
     cache[hkey] = hyps
     return hyps
+
+
+def _hypotheses_two_pass(order, P, size, idx_l, view, r, vox_xyz, tree, radius, n_rot, p):
+    """SATv2-opt: the leader clustering (sequential, it depends on earlier assignments) first, then each cluster's
+    fused mask, support and scores in worker threads. Same clusters, same values, same order as the single loop."""
+    from concurrent.futures import ThreadPoolExecutor
+    assigned = np.zeros(len(idx_l), bool)
+    clusters = []
+    for s_ in order:
+        if assigned[s_]:
+            continue
+        lo, hi = P.indptr[s_], P.indptr[s_ + 1]
+        j, it = P.indices[lo:hi], P.data[lo:hi]
+        iou = it / (size[s_] + size[j] - it)
+        mem = j[(iou >= p.tau) & ~assigned[j]]
+        mem = np.unique(np.concatenate([[s_], mem]))
+        assigned[mem] = True
+        clusters.append((s_, mem))
+
+    def one(c):
+        s_, mem = c
+        allv = np.concatenate([idx_l[m] for m in mem])
+        u, cnt = np.unique(allv, return_counts=True)
+        fused = u[cnt >= p.rho * len(mem)]
+        if fused.size == 0:
+            fused = idx_l[s_]
+        cover = len(tree.query_ball_point(vox_xyz[idx_l[s_], :2].mean(0), r=radius - 1.0)) * n_rot
+        support = min(len(np.unique(view[mem])) / max(cover, 1), 1.0)
+        return {"mask": fused, "n": len(mem), "seed": float(r[s_]), "mean": float(r[mem].mean()),
+                "cons": float(r[mem].mean() * support)}
+    with ThreadPoolExecutor(int(os.environ.get("SATV2_OPT_THREADS", "8"))) as ex:
+        return list(ex.map(one, clusters))
 
 
 def select_hypotheses(hyps, V, vox_counts, sem_final, p: FusionParams, info: Optional[dict] = None):
