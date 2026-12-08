@@ -21,7 +21,7 @@ import numpy as np
 import torch
 
 from segmentanytreev2.metrics import aggregate, evaluate_scene
-from segmentanytreev2.model import load_model
+from segmentanytreev2.model import flash_supported, load_model
 from segmentanytreev2.pipeline import InferenceSettings, fuse, semantic_from_votes, window_candidates
 from segmentanytreev2.predict import DEFAULT_CONFIG, DEFAULT_WEIGHTS
 from segmentanytreev2.scenes import list_scenes
@@ -50,7 +50,10 @@ def main():
                          names=[x for x in args.scenes.split(",") if x])
     out = Path(args.out)
     (out / "labels").mkdir(parents=True, exist_ok=True)
-    model, _ = load_model(args.config, args.weights, flash=not args.no_flash)
+    flash = not args.no_flash and flash_supported()
+    if not args.no_flash and not flash:
+        print("flash-attn not available on this GPU: running without it (same model, fp32 attention)", flush=True)
+    model, _ = load_model(args.config, args.weights, flash=flash)
     print(f"{len(scenes)} scenes ({args.split}, {args.subset})", flush=True)
     results, rows = [], []
     for sc in scenes:

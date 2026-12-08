@@ -19,6 +19,11 @@ def status(name: str, ok: bool, detail: str = ""):
     return ok
 
 
+def _flash() -> bool:
+    from segmentanytreev2.model import flash_supported
+    return flash_supported()
+
+
 def main() -> int:
     print("SegmentAnyTreeV2 installation check")
     good = True
@@ -41,7 +46,7 @@ def main() -> int:
         sys.path.insert(0, str(REPO))
     try:
         from segmentanytreev2.model import build_from_config
-        model, _ = build_from_config(str(CONFIG), flash=importlib.util.find_spec("flash_attn") is not None)
+        model, _ = build_from_config(str(CONFIG), flash=_flash())
         n = sum(p.numel() for p in model.parameters())
         good &= status("model", True, f"{n / 1e6:.1f} M parameters ({CONFIG.name})")
     except Exception as e:  # noqa: BLE001
@@ -54,7 +59,7 @@ def main() -> int:
         try:
             import numpy as np
             from segmentanytreev2.model import load_model, predict_window
-            model, _ = load_model(str(CONFIG), str(WEIGHTS), flash=importlib.util.find_spec("flash_attn") is not None)
+            model, _ = load_model(str(CONFIG), str(WEIGHTS), flash=_flash())
             xyz = np.random.default_rng(0).uniform([-12, -12, 0], [12, 12, 20], (20000, 3)).astype(np.float32)
             out = predict_window(model, xyz, 0.1, amp=False)
             status("forward pass", True, f"{out['mask_logits'].shape[0]} queries on a random window")

@@ -14,14 +14,18 @@ from __future__ import annotations
 
 import argparse
 import csv
+import os
 import time
 from pathlib import Path
+
+# expandable segments: no fragmentation of the CUDA cache between windows of different size (must precede CUDA init)
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 import numpy as np
 import torch
 
 from segmentanytreev2.io import POINT_CLOUD_SUFFIXES, PointCloud, read_point_cloud, write_point_cloud
-from segmentanytreev2.model import REPO, load_model
+from segmentanytreev2.model import REPO, flash_supported, load_model
 from segmentanytreev2.pipeline import InferenceSettings, fuse, semantic_from_votes, window_candidates
 from segmentanytreev2.voxel import voxelize
 
@@ -99,7 +103,7 @@ def main():
     ap.add_argument("--config", default=str(DEFAULT_CONFIG))
     ap.add_argument("--tta", action="store_true", help="4 rotations about z (0/90/180/270 deg): ~4x slower, "
                                                        "+0.2 pp F1 on the FOR-instanceV2 test split")
-    ap.add_argument("--no-flash", action="store_true", help="run without flash attention (if flash-attn is not installed)")
+    ap.add_argument("--no-flash", action="store_true", help="run without flash attention (chosen automatically when flash-attn or the GPU cannot run it)")
     ap.add_argument("--max-voxels", type=int, default=1_200_000, help="voxel cap per window; lower it if the GPU "
                                                                        "runs out of memory (default 1,200,000)")
     args = ap.parse_args()
@@ -109,7 +113,10 @@ def main():
     files = collect_inputs(args.inputs)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    model, _ = load_model(args.config, args.weights, flash=not args.no_flash)
+    flash = not args.no_flash and flash_supported()
+    if not args.no_flash and not flash:
+        print("flash-attn not available on this GPU: running without it (same model, fp32 attention)", flush=True)
+    model, _ = load_model(args.config, args.weights, flash=flash)
     print(f"SegmentAnyTreeV2: {len(files)} file(s), weights {Path(args.weights).name}, "
           f"{'4-rotation TTA' if args.tta else 'single pass'}", flush=True)
     for f in files:
