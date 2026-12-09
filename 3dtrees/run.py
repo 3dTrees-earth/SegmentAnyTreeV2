@@ -4,8 +4,9 @@
     python /src/run.py --dataset-path input.laz --output-dir output_dir [--weights v3|v2] [--tta]
 
 Reads one LAS/LAZ file, segments individual trees with SegmentAnyTreeV2 and writes, into --output-dir,
-  <stem>_segmentanytreev2.laz   every input point and attribute, plus the instance dimension (tree id, 0 = no tree)
-                                and the semantic dimension (0 ground, 1 wood, 2 leaf)
+  <stem>_segmentanytreev2.laz   every input point and attribute, plus the instance dimension (tree id, 0 = no tree),
+                                the semantic dimension (0 ground, 1 wood, 2 leaf) and the score dimension (the
+                                tree's selection score from the trees table, -1 for points without a tree)
   <stem>_trees.csv              one row per tree: id, points, top position, base height, height, score
 Exit codes: 0 done, 2 input refused (unreadable, empty, not LAS/LAZ), 3 no CUDA GPU.
 """
@@ -38,8 +39,19 @@ def parse_args(argv=None):
     ap.add_argument("--tta", action="store_true", help="4 rotations about the vertical axis: about 4x slower")
     ap.add_argument("--instance-dim", default="PredInstance_SATv2", help="name of the tree id dimension")
     ap.add_argument("--semantic-dim", default="PredSemantic_SATv2", help="name of the semantic class dimension")
+    ap.add_argument("--score-dim", default="PredScore_SATv2",
+                    help="name of the per-point tree score dimension (-1 for points without a tree)")
     ap.add_argument("--no-flash", action="store_true", help=argparse.SUPPRESS)
     return ap.parse_args(argv)
+
+
+def point_scores(inst, scores):
+    """Per-point tree score: the score of the point's tree as written to the trees table (rounded to 4 decimals,
+    as tree_table does), -1 for points without a tree (id 0). scores[k] is the score of tree k, scores[0] unused."""
+    import numpy as np
+    table = np.array([round(float(v), 4) for v in scores], dtype=np.float32)
+    table[0] = -1.0
+    return table[np.asarray(inst, dtype=np.int64)]
 
 
 def refuse(code: int, msg: str) -> int:
@@ -52,11 +64,11 @@ def main(argv=None) -> int:
     src = Path(a.dataset_path)
     if src.suffix.lower() not in (".las", ".laz"):
         return refuse(2, f"input must be a .las or .laz file: {src.name}")
-    for n in (a.instance_dim, a.semantic_dim):
+    for n in (a.instance_dim, a.semantic_dim, a.score_dim):
         if not NAME.match(n):
             return refuse(2, f"invalid dimension name '{n}' (letters, digits, underscore; max 32 characters)")
-    if a.instance_dim == a.semantic_dim:
-        return refuse(2, "instance and semantic dimension names must differ")
+    if len({a.instance_dim, a.semantic_dim, a.score_dim}) < 3:
+        return refuse(2, "instance, semantic and score dimension names must differ")
 
     import laspy
     import numpy as np
@@ -91,11 +103,12 @@ def main(argv=None) -> int:
     out_dir = Path(a.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     existing = set(las.point_format.dimension_names)
-    for name, typ in ((a.instance_dim, np.uint32), (a.semantic_dim, np.uint8)):
+    for name, typ in ((a.instance_dim, np.uint32), (a.semantic_dim, np.uint8), (a.score_dim, np.float32)):
         if name not in existing:
             las.add_extra_dim(laspy.ExtraBytesParams(name=name, type=typ))
     las[a.instance_dim] = inst.astype(np.uint32)
     las[a.semantic_dim] = sem.astype(np.uint8)
+    las[a.score_dim] = point_scores(inst, scores)
     dst = out_dir / f"{src.stem}_segmentanytreev2.laz"
     las.write(dst)
     rows = tree_table(xyz, inst, scores)

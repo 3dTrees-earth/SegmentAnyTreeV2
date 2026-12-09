@@ -20,8 +20,9 @@
 >     python /src/run.py --dataset-path /data/plot.laz --output-dir /data/out    # --weights v2, --tta
 > ```
 >
-> writes `out/plot_segmentanytreev2.laz` (all input attributes plus `PredInstance_SATv2`, tree id, 0 = no tree, and
-> `PredSemantic_SATv2`, 0 ground / 1 wood / 2 leaf) and `out/plot_trees.csv`. Exit code 2 = input refused,
+> writes `out/plot_segmentanytreev2.laz` (all input attributes plus `PredInstance_SATv2`, tree id, 0 = no tree,
+> `PredSemantic_SATv2`, 0 ground / 1 wood / 2 leaf, and `PredScore_SATv2`, the tree's score from the trees table,
+> -1 = no tree) and `out/plot_trees.csv`. Exit code 2 = input refused,
 > 3 = no CUDA GPU.
 
 # SegmentAnyTreeV2
