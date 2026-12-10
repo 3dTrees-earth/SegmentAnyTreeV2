@@ -29,7 +29,8 @@
 > writes `out/plot_segmentanytreev2.laz` (all input attributes plus `PredInstance_SATv2`, tree id, 0 = no tree,
 > `PredSemantic_SATv2`, 0 ground / 1 wood / 2 leaf, and `PredScore_SATv2`, the tree's score from the trees table,
 > -1 = no tree) and `out/plot_trees.csv`. Exit code 2 = input refused,
-> 3 = no CUDA GPU.
+> 3 = no CUDA GPU. `PredScore_SATv2` is the score of the tile run that produced the point: when SmartTile merges
+> tiles, a tree joined from several tiles can carry different scores on its parts.
 
 # SegmentAnyTreeV2
 
