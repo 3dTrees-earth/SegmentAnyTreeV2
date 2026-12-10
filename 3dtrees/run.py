@@ -3,7 +3,8 @@
 
     python /src/run.py --dataset-path input.laz --output-dir output_dir [--weights v3|v2] [--tta]
 
-Reads one LAS/LAZ file, segments individual trees with SegmentAnyTreeV2 and writes, into --output-dir,
+Reads one LAS/LAZ file (COPC too; its output is plain LAZ), segments individual trees with SegmentAnyTreeV2 and
+writes, into --output-dir,
   <stem>_segmentanytreev2.laz   every input point and attribute, plus the instance dimension (tree id, 0 = no tree),
                                 the semantic dimension (0 ground, 1 wood, 2 leaf) and the score dimension (the
                                 tree's selection score from the trees table, -1 for points without a tree)
@@ -59,6 +60,22 @@ def refuse(code: int, msg: str) -> int:
     return code
 
 
+def output_stem(src: Path) -> str:
+    """File stem for the outputs: 'plot.copc.laz' gives 'plot', as 'plot.laz' does."""
+    stem = src.stem
+    return stem[:-5] if stem.lower().endswith(".copc") else stem
+
+
+def drop_copc(las) -> bool:
+    """COPC input (a LAZ 1.4 file with an octree index): the output is written as plain LAZ with the same points in
+    the same order, so the COPC info VLR and hierarchy EVLR, which laspy cannot write, are dropped. True if any was."""
+    before = len(las.header.vlrs) + len(las.evlrs or [])
+    las.header.vlrs = type(las.header.vlrs)([v for v in las.header.vlrs if v.user_id != "copc"])
+    if las.evlrs:
+        las.evlrs = type(las.evlrs)([v for v in las.evlrs if v.user_id != "copc"])
+    return len(las.header.vlrs) + len(las.evlrs or []) < before
+
+
 def main(argv=None) -> int:
     a = parse_args(argv)
     src = Path(a.dataset_path)
@@ -109,10 +126,13 @@ def main(argv=None) -> int:
     las[a.instance_dim] = inst.astype(np.uint32)
     las[a.semantic_dim] = sem.astype(np.uint8)
     las[a.score_dim] = point_scores(inst, scores)
-    dst = out_dir / f"{src.stem}_segmentanytreev2.laz"
+    stem = output_stem(src)
+    dst = out_dir / f"{stem}_segmentanytreev2.laz"
+    if drop_copc(las):
+        print("COPC input: the output is written as plain LAZ (same points, same order)", flush=True)
     las.write(dst)
     rows = tree_table(xyz, inst, scores)
-    with open(out_dir / f"{src.stem}_trees.csv", "w", newline="") as fh:
+    with open(out_dir / f"{stem}_trees.csv", "w", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=["tree_id", "n_points", "top_x", "top_y", "top_z", "base_z", "height_m", "score"])
         w.writeheader()
         w.writerows(rows)

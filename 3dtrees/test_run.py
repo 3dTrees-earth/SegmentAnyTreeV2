@@ -31,6 +31,34 @@ def test_rejects_equal_dimension_names(tmp_path):
     assert cli.main(["--dataset-path", str(f), "--output-dir", str(tmp_path), "--score-dim", "PredInstance_SATv2"]) == 2
 
 
+def test_output_stem_strips_copc():
+    assert cli.output_stem(Path("a/plot.copc.laz")) == "plot"
+    assert cli.output_stem(Path("a/plot.laz")) == "plot"
+    assert cli.output_stem(Path("a/plot.COPC.LAZ")) == "plot"
+
+
+def test_copc_input_writes_plain_laz(tmp_path):
+    """A COPC input (3000 synthetic points, written by PDAL writers.copc) is read, gets the three dimensions and is
+    written as plain LAZ with the same points in the same order; laspy refuses to write it with its COPC records."""
+    import laspy
+    src = Path(__file__).with_name("testdata") / "tiny.copc.laz"
+    las = laspy.read(src)
+    assert any(v.user_id == "copc" for v in las.header.vlrs)
+    xyz = np.c_[las.x, las.y, las.z]
+    las.add_extra_dim(laspy.ExtraBytesParams(name="PredInstance_SATv2", type=np.uint32))
+    las["PredInstance_SATv2"] = np.arange(len(las.points), dtype=np.uint32)
+    with pytest.raises(NotImplementedError):
+        las.write(tmp_path / "fails.laz")
+    assert cli.drop_copc(las)
+    las.write(tmp_path / "out.laz")
+    out = laspy.read(tmp_path / "out.laz")
+    assert not any(v.user_id == "copc" for v in out.header.vlrs)
+    assert len(out.points) == len(xyz) == 3000
+    np.testing.assert_array_equal(np.c_[out.x, out.y, out.z], xyz)
+    np.testing.assert_array_equal(np.asarray(out.PredInstance_SATv2), np.arange(3000))
+    assert not cli.drop_copc(out)
+
+
 @pytest.mark.skipif(not os.environ.get("SATV2_TEST_OUTPUT"), reason="set SATV2_TEST_OUTPUT to a run's output dir")
 def test_output_matches_table():
     import laspy
