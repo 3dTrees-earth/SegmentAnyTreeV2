@@ -67,33 +67,3 @@ jobs:
         env:
           IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.build.outputs.digest }}
         run: docker run --rm "$IMAGE" python /src/run.py --version
-
-      # Singularity image for Galaxy: Galaxy pulls oras://...:<version>-sif; Docker stays for local use.
-      - name: Free the Docker cache before the SIF build
-        if: github.event_name == 'release'
-        run: docker system prune -af && df -h /
-
-      - name: Set up Apptainer
-        if: github.event_name == 'release'
-        uses: eWaterCycle/setup-apptainer@v3
-        with:
-          apptainer-version: 1.5.4
-
-      - name: Build the SIF from the pushed digest and push it via ORAS
-        if: github.event_name == 'release'
-        env:
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          ACTOR: ${{ github.actor }}
-          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-          DIGEST: ${{ steps.build.outputs.digest }}
-          VERSION: ${{ steps.meta.outputs.version }}
-        run: |
-          set -euo pipefail
-          echo "$GHCR_TOKEN" | apptainer registry login -u "$ACTOR" --password-stdin docker://ghcr.io
-          echo "$GHCR_TOKEN" | apptainer registry login -u "$ACTOR" --password-stdin oras://ghcr.io
-          export APPTAINER_TMPDIR="$RUNNER_TEMP/apptainer" APPTAINER_CACHEDIR="$RUNNER_TEMP/apptainer-cache"
-          mkdir -p "$APPTAINER_TMPDIR" "$APPTAINER_CACHEDIR"
-          apptainer build tool.sif "docker://${IMAGE}@${DIGEST}"
-          apptainer exec --cleanenv --contain tool.sif python /src/run.py --version
-          apptainer push tool.sif "oras://${IMAGE}:${VERSION}-sif"
-          echo "SIF: oras://${IMAGE}:${VERSION}-sif ($(du -h tool.sif | cut -f1), from ${DIGEST})" >> "$GITHUB_STEP_SUMMARY"

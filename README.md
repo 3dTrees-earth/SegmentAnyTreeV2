@@ -18,8 +18,8 @@
 > - **Runs on every current NVIDIA data-centre GPU**: V100, T4, A100, A40/A6000, L40S, H100/H200 and Blackwell
 >   (compute capability 7.0 to 12.0; PyTorch 2.8 with CUDA 12.8, a build gate checks every compiled extension).
 >   flash-attn is used on compute capability 8.0 to 9.x; elsewhere the chunked fp32 attention runs.
-> - **3Dtrees command line and image**: `ghcr.io/3dtrees-earth/segmentanytreev2:<version>` (Docker) and
->   `oras://ghcr.io/3dtrees-earth/segmentanytreev2:<version>-sif` (Apptainer), weights included, built on each release.
+> - **3Dtrees command line and image**: `ghcr.io/3dtrees-earth/segmentanytreev2:<version>` (Docker), weights
+>   included, built on each release. Galaxy and Apptainer use this Docker image directly.
 >
 > ```bash
 > docker run --gpus all -v $PWD:/data ghcr.io/3dtrees-earth/segmentanytreev2:2.0.0 \
@@ -28,8 +28,10 @@
 >
 > writes `out/plot_segmentanytreev2.laz` (all input attributes plus `PredInstance_SATv2`, tree id, 0 = no tree,
 > `PredSemantic_SATv2`, 0 ground / 1 wood / 2 leaf, and `PredScore_SATv2`, the tree's score from the trees table,
-> -1 = no tree) and `out/plot_trees.csv`. Exit code 2 = input refused,
-> 3 = no CUDA GPU. `PredScore_SATv2` is the score of the tile run that produced the point: when SmartTile merges
+> -1 = no tree) and `out/plot_trees.csv`. Input: LAS, LAZ or COPC (a COPC input gives a plain LAZ output). A tile
+> with no points or no trees gives a valid output (all points 0 / -1, a trees table with only its header) and exit
+> code 0; exit code 2 = input refused (unreadable, not LAS/LAZ, a dimension name that is a standard LAS field),
+> 3 = no CUDA GPU. An input dimension with an output name is replaced. `PredScore_SATv2` is the score of the tile run that produced the point: when SmartTile merges
 > tiles, a tree joined from several tiles can carry different scores on its parts.
 
 # SegmentAnyTreeV2
