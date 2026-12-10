@@ -15,7 +15,7 @@ import os
 _LEAN = os.environ.get("SATV2_OPT_LEAN_EXTRACT", "1") == "1"         # build binary masks block-wise, no (K, N) float copy
 _SKIP_UNUSED = os.environ.get("SATV2_OPT_SKIP_UNUSED", "1") == "1"   # skip mask_prob / mask_margin (unused by fusion)
 _ROW_CHUNK = int(os.environ.get("SATV2_OPT_ROW_CHUNK", "32"))
-_DEFER_CPU = os.environ.get("SATV2_OPT_OVERLAP", "0") == "1"           # return the CPU half for a worker thread
+_DEFER_CPU = os.environ.get("SATV2_OPT_OVERLAP", "1") == "1"           # return the CPU half for a worker thread
 
 
 @dataclass

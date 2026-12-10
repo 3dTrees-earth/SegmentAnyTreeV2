@@ -6,7 +6,25 @@ Author: Xiaoyang Wu (xiaoyang.wu.cs@gmail.com), Kaixin Xu
 Please cite our work if the code is helpful to you.
 """
 
+import os
+
 import torch
+
+# SATv2-opt: one CUDA kernel instead of ~300 small launches per call; same codes (test: scripts/test_hilbert.py)
+_HILBERT_CUDA = os.environ.get("SATV2_OPT_HILBERT_CUDA", "1") == "1"
+
+
+def _cuda_encode(locs, num_dims, num_bits):
+    if not (_HILBERT_CUDA and locs.is_cuda and num_dims == 3 and locs.dim() == 2 and locs.shape[0] > 1):
+        return None
+    try:
+        from segmentanytreev2.fast_fps import _load
+        ext = _load()
+    except Exception:  # noqa: BLE001
+        return None
+    if ext is None or not hasattr(ext, "fm_hilbert_encode"):
+        return None
+    return ext.fm_hilbert_encode(locs, int(num_bits))
 
 
 def right_shift(binary, k=1, axis=-1):
@@ -115,6 +133,9 @@ def encode(locs, num_dims, num_bits):
     """
 
     # Keep around the original shape for later.
+    fast = _cuda_encode(locs, num_dims, num_bits)
+    if fast is not None:
+        return fast
     orig_shape = locs.shape
     bitpack_mask = 1 << torch.arange(0, 8).to(locs.device)
     bitpack_mask_rev = bitpack_mask.flip(-1)

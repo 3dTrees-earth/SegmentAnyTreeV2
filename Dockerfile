@@ -29,6 +29,8 @@ COPY segmentanytreev2/csrc ./fps
 RUN python -m pip install --no-build-isolation ./libs/pointops ./fps
 COPY 3dtrees/cuda_arch_check.py ./
 RUN python cuda_arch_check.py --require 7.0,7.5,8.0,8.6,8.9,9.0,10.0,12.0 --out /build/cuda_archs.json
+# the 3Dtrees kernels must load (an unresolved symbol would otherwise fall back to torch_cluster silently)
+RUN python -c "import torch, satv2_fps_cuda as e; missing = [f for f in ('fm_fps', 'fm_fps_batched', 'fm_hilbert_encode') if not hasattr(e, f)]; assert not missing, missing"
 
 FROM nvidia/cuda:${CUDA}-runtime-ubuntu22.04
 ENV DEBIAN_FRONTEND=noninteractive PYTHONUNBUFFERED=1 \

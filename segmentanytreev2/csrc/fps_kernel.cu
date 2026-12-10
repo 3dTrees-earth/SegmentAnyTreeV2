@@ -13,6 +13,7 @@
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
 
 namespace {
 
@@ -176,7 +177,58 @@ torch::Tensor fm_fps_batched(torch::Tensor src, torch::Tensor offsets, torch::Te
   return out;
 }
 
+// SATv2-opt: Hilbert code of 3-D integer grid coordinates in one launch. Same integer result as
+// pointcept/models/utils/serialization/hilbert.py encode() (Skilling's transform on bit arrays): bit b of
+// that code is bit (nb-1-b) here; the bit-array steps become shifts and masks on three integers.
+__global__ void hilbert_encode_kernel(const int64_t* __restrict__ locs, int64_t* __restrict__ out,
+                                      int64_t n, int nb) {
+  int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  const unsigned long long full = (nb >= 64) ? ~0ULL : ((1ULL << nb) - 1ULL);
+  unsigned long long x[3];
+  for (int d = 0; d < 3; ++d) x[d] = ((unsigned long long)locs[i * 3 + d]) & full;
+  for (int b = 0; b < nb; ++b) {
+    const unsigned long long Q = 1ULL << (nb - 1 - b);
+    const unsigned long long L = Q - 1ULL;
+    for (int d = 0; d < 3; ++d) {
+      if (x[d] & Q) {
+        x[0] ^= L;
+      } else {
+        const unsigned long long t = (x[0] ^ x[d]) & L;
+        x[0] ^= t;
+        x[d] ^= t;
+      }
+    }
+  }
+  // interleave, most significant first: position b*3+d of the 3*nb bit string
+  unsigned long long g = 0ULL;
+  for (int b = 0; b < nb; ++b)
+    for (int d = 0; d < 3; ++d)
+      g = (g << 1) | ((x[d] >> (nb - 1 - b)) & 1ULL);
+  // Gray to binary (prefix xor), as gray2binary
+  for (int s = 32; s > 0; s >>= 1) g ^= g >> s;
+  out[i] = (int64_t)g;
+}
+
+torch::Tensor fm_hilbert_encode(torch::Tensor locs, int64_t num_bits) {
+  TORCH_CHECK(locs.is_cuda() && locs.dim() == 2 && locs.size(1) == 3, "locs must be (N, 3) on CUDA");
+  TORCH_CHECK(num_bits >= 1 && num_bits * 3 <= 63, "num_bits out of range");
+  const at::cuda::OptionalCUDAGuard guard(device_of(locs));
+  auto l = locs.to(torch::kLong).contiguous();
+  const int64_t n = l.size(0);
+  auto out = torch::empty({n}, l.options());
+  if (n > 0) {
+    const int threads = 256;
+    const int64_t blocks = (n + threads - 1) / threads;
+    hilbert_encode_kernel<<<(unsigned int)blocks, threads, 0, at::cuda::getCurrentCUDAStream()>>>(
+        l.data_ptr<int64_t>(), out.data_ptr<int64_t>(), n, (int)num_bits);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  }
+  return out;
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("fm_fps", &fm_fps, "Farthest point sampling, same picks as torch_cluster.fps");
   m.def("fm_fps_batched", &fm_fps_batched, "fm_fps for a batch of clouds, one launch per step");
+  m.def("fm_hilbert_encode", &fm_hilbert_encode, "Hilbert code of (N, 3) grid coordinates, as pointcept hilbert.encode");
 }

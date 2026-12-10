@@ -29,7 +29,7 @@ from segmentanytreev2.rank import consensus
 from segmentanytreev2.voxel import VoxelScene, iter_window_members, window_centers, window_members
 
 
-_OVERLAP = os.environ.get("SATV2_OPT_OVERLAP", "0") == "1"
+_OVERLAP = os.environ.get("SATV2_OPT_OVERLAP", "1") == "1"   # SATv2-opt: CPU half of extraction in worker threads
 _POOL = None
 
 
@@ -43,6 +43,7 @@ def _pool():
 
 _BATCH_VOXELS = int(os.environ.get("SATV2_OPT_BATCH_VOXELS", "400000"))   # SATv2-opt: voxels per forward pass (0 = one window at a time)
 _BATCH_MAX = int(os.environ.get("SATV2_OPT_BATCH_MAX", "256"))        # SATv2-opt: windows per forward pass at most
+_POST_THREADS = int(os.environ.get("SATV2_OPT_POST_THREADS", "2"))   # SATv2-opt: workers for the CPU half (overlap)
 _EMPTY_CACHE_GIB = float(os.environ.get("SATV2_OPT_EMPTY_CACHE_GIB", "0"))  # SATv2-opt: free cache above this slack
 
 
@@ -184,7 +185,7 @@ def _window_candidates_batched(model, vs: VoxelScene, s: InferenceSettings, amp_
     cands: List[WindowCandidates] = []
     n_win = 0
     batches = _batches(_prepared_windows(vs, s, centers, members), _BATCH_VOXELS, _BATCH_MAX)
-    with ThreadPoolExecutor(1) as prep:
+    with ThreadPoolExecutor(1) as prep, ThreadPoolExecutor(_POST_THREADS) as post:
         nxt = prep.submit(next, batches, None)
         while True:
             batch = nxt.result()
@@ -204,6 +205,8 @@ def _window_candidates_batched(model, vs: VoxelScene, s: InferenceSettings, amp_
                     wi * 100 + int(rot // 1) % 100, m, local, center_local, s.radius, pred["mask_logits"],
                     pred["scores"], seg_pred, vs.counts[m], score_min=s.score_min, nms_iou=s.nms_iou,
                     mask_thr=s.mask_thr, boundary_margin=s.boundary_margin, tree_idx=pred.get("tree_idx"))
+                if _OVERLAP and hasattr(wc, "run"):
+                    wc = post.submit(wc.run)   # SATv2-opt: CPU half overlaps the next batch's GPU work
                 cands.append(wc)
                 n_win += 1
             del preds
