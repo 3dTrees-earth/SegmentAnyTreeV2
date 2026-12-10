@@ -9,6 +9,11 @@
 >   `SATV2_OPT_FPS`, `SATV2_OPT_ATTN_CHUNK`, `SATV2_OPT_DEC_QCHUNK`, `SATV2_OPT_TREE_ONLY_MASKS`,
 >   `SATV2_OPT_LEAN_EXTRACT`, `SATV2_OPT_SKIP_UNUSED`, `SATV2_OPT_FUSION`; set one to `0` for the original code
 >   path. Results stay within the model's own run-to-run noise.
+> - **Many windows per forward pass.** Small windows (sparse or large-area tiles) are packed into one GPU pass of up
+>   to 400,000 voxels, with batched decoder, query sampling and serialization; each window still sees only its own
+>   points. A 7 M point TLS tile: 1706 → 491 s on an RTX A6000, GPU busy 40 → 68 %; dense plots, where the GPU is
+>   already busy, stay as fast as before. Switches `SATV2_OPT_BATCH_VOXELS` (`0` = one window at a time),
+>   `SATV2_OPT_DEC_BATCH`, `SATV2_OPT_VEC_PADDING`, `SATV2_OPT_FPS_BATCH`.
 > - **Runs on every current NVIDIA data-centre GPU**: V100, T4, A100, A40/A6000, L40S, H100/H200 and Blackwell
 >   (compute capability 7.0 to 12.0; PyTorch 2.8 with CUDA 12.8, a build gate checks every compiled extension).
 >   flash-attn is used on compute capability 8.0 to 9.x; elsewhere the chunked fp32 attention runs.

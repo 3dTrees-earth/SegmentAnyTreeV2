@@ -1,3 +1,5 @@
+import os
+
 import torch
 import spconv.pytorch as spconv
 
@@ -16,6 +18,8 @@ from pointcept.models.utils import (
     bincount2offset,
 )
 
+
+_PER_SAMPLE_DEPTH = os.environ.get("SATV2_OPT_PER_SAMPLE_DEPTH", "1") == "1"  # SATv2-opt, batched windows only
 
 class Point(Dict):
     """
@@ -49,6 +53,27 @@ class Point(Dict):
             self["batch"] = offset2batch(self.offset)
         elif "offset" not in self.keys() and "batch" in self.keys():
             self["offset"] = batch2offset(self.batch)
+
+    def _sample_depths(self):
+        """Serialization depth of each window as it would be alone: bit length of (max grid coordinate + 1)."""
+        if "_sample_depth" not in self.keys():
+            import torch_scatter
+            gmax = torch_scatter.segment_csr(self.grid_coord.max(1)[0].long(),
+                                             torch.nn.functional.pad(self.offset.long(), (1, 0)), reduce="max")
+            d = torch.floor(torch.log2((gmax + 1).double())).long() + 1   # bit_length for positive integers
+            self["_sample_depth"] = d.cpu()
+        return self["_sample_depth"]
+
+    def _code_per_sample(self, order_, depth):
+        """Codes of each window with its own depth (one encode per distinct depth), batch index above all bits."""
+        d_sample = self._sample_depths()
+        d_point = torch.repeat_interleave(d_sample.to(self.grid_coord.device),
+                                          offset2bincount(self.offset).to(self.grid_coord.device))
+        code = torch.empty(self.grid_coord.shape[0], dtype=torch.long, device=self.grid_coord.device)
+        for d in torch.unique(d_sample).tolist():
+            sel = d_point == d
+            code[sel] = encode(self.grid_coord[sel], None, int(d), order=order_)
+        return code | (self.batch.long() << depth * 3)
 
     def serialization(self, order="z", depth=None, shuffle_orders=False):
         """
@@ -86,10 +111,15 @@ class Point(Dict):
         #  Order2 ([n]),
         #   ...
         #  OrderN ([n])] (k, n)
-        code = [
-            encode(self.grid_coord, self.batch, depth, order=order_) for order_ in order
-        ]
-        code = torch.stack(code)
+        if _PER_SAMPLE_DEPTH and len(self.offset) > 1:
+            # SATv2-opt (batched windows): encode each window with its own depth, as if it were alone, and put the
+            # batch index above the largest window's bits, so every window keeps its single-window point order.
+            code = torch.stack([self._code_per_sample(order_, depth) for order_ in order])
+        else:
+            code = [
+                encode(self.grid_coord, self.batch, depth, order=order_) for order_ in order
+            ]
+            code = torch.stack(code)
         order = torch.argsort(code)
         inverse = torch.zeros_like(order).scatter_(
             dim=1,

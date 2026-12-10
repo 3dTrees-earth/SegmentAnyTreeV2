@@ -97,3 +97,27 @@ def predict_window(model, coord: np.ndarray, grid_size: float, device="cuda", am
     if out.get("tree_idx") is not None:
         res["tree_idx"] = out["tree_idx"]
     return res
+
+
+@torch.no_grad()
+def predict_windows(model, coords, grid_size: float, device="cuda", amp_dtype=torch.bfloat16, amp: bool = True):
+    """SATv2-opt: predict_window for several windows in one forward pass. coords: list of (N_i, 3) float32 arrays,
+    each prepared as for predict_window. Returns one result dict per window (same keys as predict_window)."""
+    sizes = [c.shape[0] for c in coords]
+    c = torch.from_numpy(np.concatenate(coords, 0)).pin_memory().to(device, non_blocking=True)
+    offset = torch.tensor(np.cumsum(sizes), device=device)
+    import torch_scatter   # per-window minimum in one call instead of a loop over windows (same values)
+    mins = torch_scatter.segment_csr(c, torch.nn.functional.pad(offset, (1, 0)), reduce="min")
+    lens = torch.tensor(sizes, device=device)
+    g = torch.div(c - torch.repeat_interleave(mins, lens, dim=0), grid_size, rounding_mode="floor").int()
+    inp = {"coord": c, "grid_coord": g, "feat": c, "offset": offset}
+    with torch.autocast(device_type="cuda", dtype=amp_dtype, enabled=amp):
+        outs = model.predict_batch(inp)
+    res = []
+    for out in outs:
+        r = {"seg_logits": out["seg_logits"].float(), "mask_logits": out["mask_logits"].float(),
+             "scores": torch.sigmoid(out["score_logits"].float())}
+        if out.get("tree_idx") is not None:
+            r["tree_idx"] = out["tree_idx"]
+        res.append(r)
+    return res

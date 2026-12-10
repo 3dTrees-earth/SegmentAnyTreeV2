@@ -26,7 +26,7 @@ from segmentanytreev2.fusion import FusionParams, fuse_and_merge
 from segmentanytreev2.model import predict_window
 from segmentanytreev2.postprocess import WindowCandidates, extract_window_candidates
 from segmentanytreev2.rank import consensus
-from segmentanytreev2.voxel import VoxelScene, window_centers, window_members
+from segmentanytreev2.voxel import VoxelScene, iter_window_members, window_centers, window_members
 
 
 _OVERLAP = os.environ.get("SATV2_OPT_OVERLAP", "0") == "1"
@@ -41,6 +41,8 @@ def _pool():
     return _POOL
 
 
+_BATCH_VOXELS = int(os.environ.get("SATV2_OPT_BATCH_VOXELS", "400000"))   # SATv2-opt: voxels per forward pass (0 = one window at a time)
+_BATCH_MAX = int(os.environ.get("SATV2_OPT_BATCH_MAX", "256"))        # SATv2-opt: windows per forward pass at most
 _EMPTY_CACHE_GIB = float(os.environ.get("SATV2_OPT_EMPTY_CACHE_GIB", "0"))  # SATv2-opt: free cache above this slack
 
 
@@ -85,6 +87,8 @@ def window_candidates(model, vs: VoxelScene, s: InferenceSettings, amp_dtype=tor
 
     Returns the window candidates, the summed semantic probabilities per voxel (V, 3) and the number of windows.
     """
+    if _BATCH_VOXELS > 0:
+        return _window_candidates_batched(model, vs, s, amp_dtype)
     V = vs.coord.shape[0]
     amp = s.amp != "fp32"
     centers = window_centers(vs.coord[:, :2], s.step)
@@ -130,6 +134,82 @@ def window_candidates(model, vs: VoxelScene, s: InferenceSettings, amp_dtype=tor
     if torch.cuda.is_available():
         torch.cuda.synchronize()
     cands = [c.result() if hasattr(c, "result") else c for c in cands]   # window order is kept
+    return cands, sem_acc, n_win
+
+
+def _prepared_windows(vs: VoxelScene, s: InferenceSettings, centers, members):
+    """Yield (window id, member voxels, local coords, local centre, rotation, network input) in window order,
+    exactly as the single-window loop prepares them (same voxel cap draw sequence)."""
+    rng = np.random.default_rng(0)
+    for wi, (c, m) in enumerate(zip(centers, members)):
+        if m.size == 0:
+            continue
+        if m.size > s.max_voxels:
+            m = np.sort(rng.choice(m, s.max_voxels, replace=False))
+        local = vs.coord[m].copy()
+        mn = local.min(0)
+        mx = local.max(0)
+        shift = np.array([(mn[0] + mx[0]) / 2, (mn[1] + mx[1]) / 2, mn[2]], dtype=np.float32)
+        local -= shift
+        center_local = (c - shift[:2]).astype(np.float32)
+        for rot in s.tta_rot:
+            yield wi, m, local, center_local, rot, rotate_xy(local, rot)
+
+
+def _batches(items, budget: int, max_windows: int):
+    """Pack consecutive prepared windows into batches of at most `budget` voxels (a larger window runs alone)."""
+    batch, n = [], 0
+    for it in items:
+        k = it[5].shape[0]
+        if batch and (n + k > budget or len(batch) >= max_windows):
+            yield batch
+            batch, n = [], 0
+        batch.append(it)
+        n += k
+    if batch:
+        yield batch
+
+
+def _window_candidates_batched(model, vs: VoxelScene, s: InferenceSettings, amp_dtype=torch.bfloat16):
+    """SATv2-opt (SATV2_OPT_BATCH_VOXELS > 0): window_candidates with several windows per forward pass.
+    The prepared windows, their order, the per-window post-processing and the outputs are those of the
+    single-window loop; only the network sees a batch. CPU preparation of the next batch runs in a thread."""
+    from concurrent.futures import ThreadPoolExecutor
+    from segmentanytreev2.model import predict_windows
+    V = vs.coord.shape[0]
+    amp = s.amp != "fp32"
+    centers = window_centers(vs.coord[:, :2], s.step)
+    members = iter_window_members(vs.coord[:, :2], centers, s.radius)   # computed lazily in the prep thread
+    sem_acc = np.zeros((V, 3), dtype=np.float32)
+    cands: List[WindowCandidates] = []
+    n_win = 0
+    batches = _batches(_prepared_windows(vs, s, centers, members), _BATCH_VOXELS, _BATCH_MAX)
+    with ThreadPoolExecutor(1) as prep:
+        nxt = prep.submit(next, batches, None)
+        while True:
+            batch = nxt.result()
+            if batch is None:
+                break
+            nxt = prep.submit(next, batches, None)
+            preds = predict_windows(model, [it[5] for it in batch], s.grid, amp_dtype=amp_dtype, amp=amp)
+            for (wi, m, local, center_local, rot, _), pred in zip(batch, preds):
+                seg_logits = pred["seg_logits"]
+                if s.sem_vote == "prob":
+                    sem_acc[m] += torch.softmax(seg_logits, -1).cpu().numpy()
+                else:
+                    lab = seg_logits.argmax(-1).cpu().numpy()
+                    sem_acc[m, lab] += 1
+                seg_pred = seg_logits.argmax(-1).cpu().numpy()
+                wc = extract_window_candidates(
+                    wi * 100 + int(rot // 1) % 100, m, local, center_local, s.radius, pred["mask_logits"],
+                    pred["scores"], seg_pred, vs.counts[m], score_min=s.score_min, nms_iou=s.nms_iou,
+                    mask_thr=s.mask_thr, boundary_margin=s.boundary_margin, tree_idx=pred.get("tree_idx"))
+                cands.append(wc)
+                n_win += 1
+            del preds
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+    cands = [c.result() if hasattr(c, "result") else c for c in cands]
     return cands, sem_acc, n_win
 
 

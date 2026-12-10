@@ -10,6 +10,8 @@ from pointcept.models.builder import MODELS
 _DEC_QCHUNK = int(os.environ.get("SATV2_OPT_DEC_QCHUNK", "50"))      # queries per attention-mask block
 _SDPA_QCHUNK = int(os.environ.get("SATV2_OPT_DEC_SDPA_CHUNK", "0"))  # queries per SDPA call (memory-saving but slow:
 # the memory-efficient kernel re-reads all keys for each block; measured 7.6x slower at 50 queries, so off by default)
+_DEC_BATCH = os.environ.get("SATV2_OPT_DEC_BATCH", "1") == "1"           # SATv2-opt: decoder over many windows at once
+_DEC_PAD_BUDGET = int(os.environ.get("SATV2_OPT_DEC_PAD_BUDGET", "40000000"))  # windows x tree voxels x queries per group
 _TREE_ONLY = os.environ.get("SATV2_OPT_TREE_ONLY_MASKS", "1") == "1"  # return (Q, N_tree) masks + tree indices, no (Q, N) copy
 
 
@@ -73,6 +75,25 @@ class _CrossAttnBlock(nn.Module):
                                              dropout_p=mha.dropout if mha.training else 0.0)
         out = out.transpose(1, 2).reshape(B, Q, d)
         return mha.out_proj(out)
+
+    @staticmethod
+    def _sdpa_b(mha: nn.MultiheadAttention, q: torch.Tensor, kv: torch.Tensor, attend: Optional[torch.Tensor]):
+        """_sdpa for a batch of windows: q (B, Q, d), kv (B, N, d), attend (B, 1, Q, N) bool, True = attend."""
+        B, Q, d = q.shape
+        N = kv.shape[1]
+        h = mha.num_heads
+        w, b = mha.in_proj_weight, mha.in_proj_bias
+        qp = F.linear(q, w[:d], b[:d] if b is not None else None).view(B, Q, h, d // h).transpose(1, 2)
+        kp = F.linear(kv, w[d:2 * d], b[d:2 * d] if b is not None else None).view(B, N, h, d // h).transpose(1, 2)
+        vp = F.linear(kv, w[2 * d:], b[2 * d:] if b is not None else None).view(B, N, h, d // h).transpose(1, 2)
+        out = F.scaled_dot_product_attention(qp, kp, vp, attn_mask=attend)
+        return mha.out_proj(out.transpose(1, 2).reshape(B, Q, d))
+
+    def forward_batched(self, q, mem, cross_attend, self_attend):
+        """SATv2-opt: forward() for padded windows (cross_attend/self_attend: (B, 1, Q, N)/(B, 1, Q, Q), True = attend)."""
+        q = self.norm1(q + self._sdpa_b(self.cross_attn, q, mem, cross_attend))
+        q = self.norm2(q + self._sdpa_b(self.self_attn, q, q, self_attend))
+        return self.norm3(q + self.ffn(q))
 
     def forward(self, q: torch.Tensor, mem: torch.Tensor, attn_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
         """
@@ -480,6 +501,97 @@ class QueryInstAndSemDecoder(nn.Module):
             aux_inst_outputs = aux_inst
 
         return out, aux_inst_outputs
+
+    def batched_inference_ok(self) -> bool:
+        return (_DEC_BATCH and not self.training and self.enable_instance and not self.enable_semantic
+                and self.mem_encoder is None and not self.shared_mask_memory and self.inst_use_attn_mask
+                and not self.score_from_mask_pool and not self.inst_return_point_logits)
+
+    def forward_batched_inference(self, x_list, tree_masks, isa_query_features):
+        """SATv2-opt (SATV2_OPT_DEC_BATCH): the instance branch for many windows at once, for inference.
+
+        Windows are grouped by their number of tree voxels; inside a group, tree voxels and queries are padded and
+        the padding is masked as keys in the cross- and self-attention, so each window attends only to its own
+        voxels and queries, as in _forward_single_instance. A window without tree voxels takes the single path.
+        Returns the same lists as forward() (tree-only masks, as with SATV2_OPT_TREE_ONLY_MASKS)."""
+        sizes = [x.shape[0] for x in x_list]
+        X = torch.cat(x_list, 0)
+        mem_all = torch.split(self.in_proj(X), sizes)
+        mf_all = torch.split(self.point_mask_proj(X), sizes)
+        B = len(x_list)
+        res = [None] * B
+        items = []
+        for i in range(B):
+            tidx = tree_masks[i].nonzero(as_tuple=False).squeeze(-1)
+            q0 = isa_query_features[i] if isa_query_features is not None else None
+            if q0 is None:
+                q0 = self.inst_queries.weight
+            if tidx.numel() == 0:
+                out, _ = self._forward_single(x_list[i], tree_masks[i], isa_query_features[i]
+                                              if isa_query_features is not None else None)
+                res[i] = (out["inst_masks"], out["inst_logits"], out.get("inst_scores"))
+                continue
+            items.append((i, mem_all[i][tidx], mf_all[i][tidx], q0))
+        items.sort(key=lambda t: t[1].shape[0])
+        group = []
+        for it in items + [None]:
+            if it is not None and (not group or (len(group) + 1) * max(it[1].shape[0], group[-1][1].shape[0])
+                                   * max(it[3].shape[0], group[-1][3].shape[0]) <= _DEC_PAD_BUDGET):
+                group.append(it)
+                continue
+            if group:
+                for (i, *_), out in zip(group, self._decode_group(group)):
+                    res[i] = out
+            group = [it] if it is not None else []
+        return {"inst_masks": [r[0] for r in res], "inst_logits": [r[1] for r in res],
+                "inst_scores": [r[2] for r in res] if self.use_score_head and self.inst_score is not None else None}
+
+    def _decode_group(self, group):
+        dev = group[0][1].device
+        d = group[0][1].shape[1]
+        B = len(group)
+        Nmax = max(g[1].shape[0] for g in group)
+        Qmax = max(g[3].shape[0] for g in group)
+        dt = group[0][1].dtype
+        MEM = torch.zeros((B, Nmax, d), dtype=dt, device=dev)
+        MF = torch.zeros((B, Nmax, d), dtype=group[0][2].dtype, device=dev)
+        kpad = torch.ones((B, Nmax), dtype=torch.bool, device=dev)
+        Q = torch.zeros((B, Qmax, d), dtype=group[0][3].dtype, device=dev)
+        qpad = torch.ones((B, Qmax), dtype=torch.bool, device=dev)
+        for b, (_, mem, mf, q0) in enumerate(group):
+            n, nq = mem.shape[0], q0.shape[0]
+            MEM[b, :n], MF[b, :n], kpad[b, :n] = mem, mf, False
+            Q[b, :nq], qpad[b, :nq] = q0, False
+        MFt = MF.transpose(1, 2)
+        chunk = _DEC_QCHUNK if _DEC_QCHUNK > 0 else Qmax
+
+        def ignore_mask(qn):
+            qm = self.inst_mask_proj(qn)
+            am = torch.empty((B, Qmax, Nmax), dtype=torch.bool, device=dev)
+            for j in range(0, Qmax, chunk):
+                am[:, j:j + chunk] = torch.matmul(qm[:, j:j + chunk], MFt).sigmoid() < 0.5
+            am |= kpad[:, None, :]
+            full = am.all(-1)          # every real voxel masked: attend to all of them, as the single path does
+            am = torch.where(full[..., None], kpad[:, None, :].expand(-1, Qmax, -1), am)
+            return am
+
+        self_attend = (~qpad)[:, None, None, :]
+        q = Q
+        am = ignore_mask(self.inst_q_norm(q))
+        for li, blk in enumerate(self.inst_blocks):
+            q = blk.forward_batched(q, MEM, (~am)[:, None], self_attend)
+            if li < len(self.inst_blocks) - 1:
+                am = ignore_mask(self.inst_q_norm(q))
+        qn = self.inst_q_norm(q)
+        qm = self.inst_mask_proj(qn)
+        outs = []
+        for b, (_, mem, mf, q0) in enumerate(group):
+            n, nq = mem.shape[0], q0.shape[0]
+            masks = torch.matmul(qm[b, :nq], mf.transpose(0, 1))
+            logits = self.inst_cls_head(qn[b, :nq])
+            score = self.inst_score(qn[b, :nq]) if (self.use_score_head and self.inst_score is not None) else None
+            outs.append((masks, logits, score))
+        return outs
 
     def forward(
         self,

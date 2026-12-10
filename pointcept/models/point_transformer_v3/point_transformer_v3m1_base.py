@@ -24,10 +24,38 @@ from pointcept.models.point_prompt_training import PDNorm
 from pointcept.models.builder import MODELS
 
 _ATTN_CHUNK = int(os.environ.get("SATV2_OPT_ATTN_CHUNK", "64"))  # SATv2-opt: patches per attention block without flash (0 = all at once)
+_VEC_PADDING = os.environ.get("SATV2_OPT_VEC_PADDING", "1") == "1"  # SATv2-opt: padding without per-window loop
+_VARLEN_ELEMS = int(os.environ.get("SATV2_OPT_VARLEN_ELEMS", str(2 ** 27)))  # SATv2-opt: attention scores per block
+_VARLEN_NOFLASH = os.environ.get("SATV2_OPT_VARLEN_NOFLASH", "1") == "1"  # SATv2-opt: batched windows without flash
 from pointcept.models.utils.misc import offset2bincount
 from pointcept.models.utils.structure import Point
 from pointcept.models.modules import PointModule, PointSequential
 
+
+
+def _padding_vectorised(offset, K: int):
+    """SATv2-opt: get_padding_and_inverse without the per-window Python loop (and its host syncs); same outputs.
+    A window with more than K points is padded to a multiple of K by repeating the points one patch earlier;
+    patches start every K points of the padded layout; a window with K points or fewer is one patch."""
+    dev = offset.device
+    bincount = offset2bincount(offset)
+    padded = torch.div(bincount + K - 1, K, rounding_mode="trunc") * K
+    need = bincount > K
+    bincount_pad = torch.where(need, padded, bincount)
+    _offset = nn.functional.pad(offset, (1, 0))
+    _offset_pad = nn.functional.pad(torch.cumsum(bincount_pad, dim=0), (1, 0))
+    shift = _offset_pad[:-1] - _offset[:-1]
+    unpad = torch.arange(_offset[-1], device=dev) + torch.repeat_interleave(shift, bincount)
+    sample = torch.repeat_interleave(torch.arange(bincount.numel(), device=dev), bincount_pad)
+    pos = torch.arange(_offset_pad[-1], device=dev)
+    tail_start = _offset_pad[1:] - K + bincount % K
+    tail = need[sample] & (bincount[sample] != bincount_pad[sample]) & (pos >= tail_start[sample])
+    pad = torch.where(tail, pos - K, pos) - shift[sample]
+    n_patch = torch.div(bincount_pad + K - 1, K, rounding_mode="trunc").clamp(min=1)
+    first = torch.repeat_interleave(torch.cumsum(n_patch, 0) - n_patch, n_patch)
+    starts = torch.repeat_interleave(_offset_pad[:-1], n_patch) + K * (torch.arange(int(n_patch.sum()), device=dev) - first)
+    cu_seqlens = nn.functional.pad(starts.to(torch.int32), (0, 1), value=int(_offset_pad[-1]))
+    return pad, unpad, cu_seqlens
 
 class RPE(torch.nn.Module):
     def __init__(self, patch_size, num_heads):
@@ -124,6 +152,10 @@ class SerializedAttention(PointModule):
             or unpad_key not in point.keys()
             or cu_seqlens_key not in point.keys()
         ):
+            if _VEC_PADDING:
+                point[pad_key], point[unpad_key], point[cu_seqlens_key] = _padding_vectorised(
+                    point.offset, self.patch_size)
+                return point[pad_key], point[unpad_key], point[cu_seqlens_key]
             offset = point.offset
             bincount = offset2bincount(offset)
             bincount_pad = (
@@ -172,7 +204,51 @@ class SerializedAttention(PointModule):
             )
         return point[pad_key], point[unpad_key], point[cu_seqlens_key]
 
+    def _varlen_attention(self, point):
+        """SATv2-opt, no flash-attn and several windows in one batch: the flash path's patch layout (patches of
+        patch_size_max per window, one patch of n points for a window with fewer), computed as dense attention in
+        blocks of patches; each block is padded to its longest patch and the padded keys are masked. Same per-patch
+        math as a single window."""
+        H, C = self.num_heads, self.channels
+        K = self.patch_size = self.patch_size_max
+        pad, unpad, cu_seqlens = self.get_padding_and_inverse(point)
+        order = point.serialized_order[self.order_index][pad]
+        inverse = unpad[point.serialized_inverse[self.order_index]]
+        qkv = self.qkv(point.feat)[order]
+        starts = cu_seqlens[:-1].long()
+        lens = (cu_seqlens[1:] - cu_seqlens[:-1]).long()
+        # longest patches first; each block is padded only to its own longest patch and sized by an element budget
+        lens_sorted, order_p = torch.sort(lens, descending=True)
+        starts_sorted = starts[order_p]
+        ls = lens_sorted.tolist()
+        out = torch.empty((qkv.shape[0], C), dtype=qkv.dtype, device=qkv.device)
+        i, P = 0, len(ls)
+        while i < P:
+            Kc = max(int(ls[i]), 1)
+            n = max(1, min(P - i, _VARLEN_ELEMS // (H * Kc * Kc)))
+            s_, l_ = starts_sorted[i:i + n], lens_sorted[i:i + n]
+            ar = torch.arange(Kc, device=qkv.device)
+            idx = (s_[:, None] + ar[None]).clamp(max=qkv.shape[0] - 1)
+            valid = ar[None] < l_[:, None]
+            q, k, v = qkv[idx].reshape(-1, Kc, 3, H, C // H).permute(2, 0, 3, 1, 4).unbind(dim=0)
+            if self.upcast_attention:
+                q, k = q.float(), k.float()
+            a = (q * self.scale) @ k.transpose(-2, -1)
+            a = a.masked_fill(~valid[:, None, None, :], float("-inf"))
+            if self.upcast_softmax:
+                a = a.float()
+            a = self.softmax(a).to(qkv.dtype)
+            o = (a @ v).transpose(1, 2).reshape(-1, Kc, C)
+            out[idx[valid]] = o[valid]
+            del a, o
+            i += n
+        feat = self.proj_drop(self.proj(out[inverse]))
+        point.feat = feat
+        return point
+
     def forward(self, point):
+        if not self.enable_flash and _VARLEN_NOFLASH and not self.enable_rpe and len(point.offset) > 1:
+            return self._varlen_attention(point)
         if not self.enable_flash:
             self.patch_size = min(
                 offset2bincount(point.offset).min().tolist(), self.patch_size_max

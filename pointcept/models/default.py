@@ -14,6 +14,9 @@ from pointcept.models.utils.structure import Point
 from pointcept.models.utils import offset2batch
 from .builder import MODELS, build_model
 
+import os as _os
+_FPS_BATCH = _os.environ.get("SATV2_OPT_FPS_BATCH", "1") == "1"   # SATv2-opt: one FPS launch per step for a batch
+
 
 @MODELS.register_module()
 class DefaultSegmentor(nn.Module):
@@ -741,6 +744,74 @@ class PTV3WithDecoder(nn.Module):
         else:
             out["score_logits"] = torch.logit(dec_out["inst_logits"][0].softmax(-1)[:, 1].clamp(1e-6, 1 - 1e-6))
         return out
+
+    def _isa_queries_batched(self, feats_list, embeddings_list, tree_masks_list):
+        """SATv2-opt: _get_isa_queries for inference (no GT) with one batched FPS over all windows that need it.
+        Same rules: no queries below 10 tree voxels, all tree voxels below query_point_num, else FPS in the
+        embedding space with ratio query_point_num / M, capped at query_point_num."""
+        from segmentanytreev2.fast_fps import fps_batched
+        nq = self.query_point_num
+        out = [None] * len(feats_list)
+        todo, srcs, ratios = [], [], []
+        for i, (f, e, m) in enumerate(zip(feats_list, embeddings_list, tree_masks_list)):
+            if m is None:
+                continue
+            idx = torch.nonzero(m).squeeze(-1)
+            M = idx.numel()
+            if M < 10:
+                continue
+            if M < nq:
+                out[i] = f[idx]
+                continue
+            todo.append((i, f[idx]))
+            srcs.append(e[idx].float())
+            ratios.append(min(nq / M, 1.0))
+        for (i, tf), sel in zip(todo, fps_batched(srcs, ratios)):
+            out[i] = tf[sel[:nq]]
+        return out
+
+    @torch.no_grad()
+    def predict_batch(self, input_dict: Dict[str, torch.Tensor]) -> List[Dict[str, torch.Tensor]]:
+        """SATv2-opt: model.predict for several windows in one pass (input offset has one entry per window).
+
+        Backbone, heads and ISA run once on the stacked windows; PTv3 keeps windows apart (per-window attention
+        patches, per-window serialization, batch index in the sparse convolutions) and the decoder loops over the
+        windows. Returns one dict per window, as model.predict would for that window alone."""
+        point = Point(input_dict)
+        point = self.backbone(point)
+        feat, point_obj = self._stitch_feats(point)
+        seg_logits = self.seg_head(feat)
+        feats_list, offset_cum = self._make_feats_list(feat, input_dict, point_obj)
+        tree_masks_list = self._make_tree_masks_list(seg_logits, offset_cum, None)
+        isa_query_features = None
+        if self.enable_isa and (self.embed_head is not None):
+            embeddings = self.embed_head(feat)
+            embeddings_list, _ = self._make_feats_list(embeddings, input_dict, point_obj)
+            if _FPS_BATCH and self.isa_fps_space == "embedding":
+                isa_query_features = self._isa_queries_batched(feats_list, embeddings_list, tree_masks_list)
+            else:
+                isa_query_features, _ = self._get_isa_queries(
+                    feats_list, embeddings_list, tree_masks_list, inst_list=None, data_dict=input_dict
+                )
+        if hasattr(self.decoder, "batched_inference_ok") and self.decoder.batched_inference_ok() and len(feats_list) > 1:
+            dec_out = self.decoder.forward_batched_inference(feats_list, tree_masks_list, isa_query_features)
+        else:
+            dec_out = self.decoder(feats_list, tree_masks=tree_masks_list, isa_query_features=isa_query_features,
+                                   debug_epoch=None)
+        seg_list, _ = self._make_feats_list(seg_logits, input_dict, point_obj)
+        outs = []
+        for i in range(len(feats_list)):
+            masks = dec_out["inst_masks"][i]
+            o = {"seg_logits": seg_list[i], "mask_logits": masks, "cls_logits": dec_out["inst_logits"][i],
+                 "tree_mask": tree_masks_list[i],
+                 "tree_idx": tree_masks_list[i].nonzero(as_tuple=False).squeeze(-1)
+                 if masks.shape[-1] != seg_list[i].shape[0] else None}
+            if dec_out.get("inst_scores") is not None:
+                o["score_logits"] = dec_out["inst_scores"][i].squeeze(-1)
+            else:
+                o["score_logits"] = torch.logit(dec_out["inst_logits"][i].softmax(-1)[:, 1].clamp(1e-6, 1 - 1e-6))
+            outs.append(o)
+        return outs
 
     # --------------------------- forward ---------------------------
 

@@ -58,3 +58,22 @@ def fps(src, batch=None, ratio=0.5):
         if not torch.equal(ref, out):
             raise RuntimeError(f"fast fps differs from torch_cluster on {n} points")
     return out
+
+
+def fps_batched(srcs, ratios):
+    """SATv2-opt: fps() for several single clouds in one kernel launch per step. srcs: list of (N_i, D) float32
+    CUDA tensors, ratios: list of floats. k_i = ceil(N_i * ratio_i) as torch_cluster computes it; starts drawn
+    with one torch.rand call. Returns a list of index tensors (local to each cloud). Falls back to fps() per cloud
+    when the batched kernel is unavailable."""
+    ext = _load() if ENABLED else None
+    if ext is None or not hasattr(ext, "fm_fps_batched") or not srcs:
+        return [fps(x, None, ratio=r) for x, r in zip(srcs, ratios)]
+    import numpy as np
+    dev = srcs[0].device
+    n = np.array([x.shape[0] for x in srcs], dtype=np.int64)
+    k = np.ceil(n.astype(np.float32) * np.asarray(ratios, dtype=np.float32)).astype(np.int64)
+    starts = (torch.rand(len(srcs), dtype=torch.float32, device=dev) * torch.tensor(n, dtype=torch.float32, device=dev)).long()
+    offsets = torch.tensor(np.concatenate([[0], np.cumsum(n)]), device=dev)
+    out = ext.fm_fps_batched(torch.cat([x.reshape(x.shape[0], -1) for x in srcs]).contiguous(), offsets, starts,
+                             torch.tensor(k, device=dev), int(k.max()), int(n.max()))
+    return [out[i, :k[i]] for i in range(len(srcs))]

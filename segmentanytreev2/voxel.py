@@ -105,3 +105,12 @@ def window_members(vox_xy: np.ndarray, centers: np.ndarray, radius: float, min_v
         idx = np.asarray(idx, dtype=np.int64)
         out.append(idx if idx.size >= min_voxels else np.empty(0, dtype=np.int64))
     return out
+
+
+def iter_window_members(vox_xy: np.ndarray, centers: np.ndarray, radius: float, min_voxels: int = 50):
+    """SATv2-opt: window_members one centre at a time (same query, same order), for a preparation thread that
+    overlaps the GPU work instead of a 16 s search before the first window."""
+    tree = cKDTree(vox_xy)
+    for c in centers:
+        idx = np.asarray(tree.query_ball_point(c, r=radius), dtype=np.int64)
+        yield idx if idx.size >= min_voxels else np.empty(0, dtype=np.int64)
