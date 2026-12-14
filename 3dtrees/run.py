@@ -9,6 +9,8 @@ writes, into --output-dir,
                                 the semantic dimension (0 ground, 1 wood, 2 leaf) and the score dimension (the
                                 tree's selection score from the trees table, -1 for points without a tree)
   <stem>_trees.csv              one row per tree: id, points, top position, base height, height, score
+Memory: the points are read and written in chunks; the window candidates go to a temporary file in $SATV2_SPILL_DIR
+(default $TMPDIR), about 6 bytes per candidate voxel id (16 GB for a 78 M point tile).
 Exit codes: 0 done (also for a tile with no points or no trees), 2 input refused (unreadable, not LAS/LAZ), 3 no CUDA GPU.
 """
 from __future__ import annotations

@@ -15,6 +15,14 @@
 >   already busy, stay as fast as before. Switches `SATV2_OPT_BATCH_VOXELS` (`0` = one window at a time),
 >   `SATV2_OPT_DEC_BATCH`, `SATV2_OPT_VEC_PADDING`, `SATV2_OPT_FPS_BATCH`, `SATV2_OPT_OVERLAP` (candidate extraction
 >   in worker threads), `SATV2_OPT_HILBERT_CUDA` (Hilbert codes in one CUDA kernel).
+> - **Host memory no longer grows with the tile.** The input is read and the output written in chunks; the window
+>   candidates (voxel ids as uint32) go to an unlinked temporary file in `$SATV2_SPILL_DIR` (default `$TMPDIR`)
+>   as soon as each window is done, and their overlaps are computed in 36 m blocks instead of one matrix of all
+>   candidates. On NEMO 2 a 77.7 M point tile now peaks at 13.5 GiB instead of 90.5 GiB of process memory (it runs
+>   within a 24 GB Slurm limit; 1.0.0 needed 91 GiB), a 32.4 M point tile at 7.8 instead of 20.0 GiB and an 8.2 M
+>   point tile at 5.3 instead of 11.2 GiB (Slurm MaxRSS), at the same run time; the fusion output is identical. The
+>   temporary file needs about 6 bytes per candidate voxel id (16 GB for the 77.7 M point tile). `SATV2_SPILL=0` keeps the candidates in memory,
+>   `SATV2_LEAN=0` restores the original consensus.
 > - **Runs on every current NVIDIA data-centre GPU**: V100, T4, A100, A40/A6000, L40S, H100/H200 and Blackwell
 >   (compute capability 7.0 to 12.0; PyTorch 2.8 with CUDA 12.8, a build gate checks every compiled extension).
 >   flash-attn is used on compute capability 8.0 to 9.x; elsewhere the chunked fp32 attention runs.
