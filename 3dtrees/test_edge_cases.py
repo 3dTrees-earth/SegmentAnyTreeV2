@@ -211,11 +211,11 @@ def test_standard_dimension_name_is_refused(tmp_path):
 def test_large_ids_do_not_overflow(tmp_path):                        # 3DT-2047: ids above 65535
     xyz = np.random.default_rng(0).uniform(0, 100, (70_000, 3))
     src = write(tmp_path / "many.laz", xyz)
-    las = laspy.read(src)
+    header, _ = cli.read_coords(src)
     inst = np.arange(1, 70_001)
     a = cli.parse_args(["--dataset-path", str(src), "--output-dir", str(tmp_path / "out")])
     scores = np.r_[0.0, np.linspace(0.1, 1.0, 70_000)]
-    cli.write_outputs(las, xyz, inst, np.zeros(70_000, np.uint8), scores, a, src)
+    cli.write_outputs(src, header, inst, np.zeros(70_000, np.uint8), scores, a)
     out = laspy.read(tmp_path / "out" / "many_segmentanytreev2.laz")
     np.testing.assert_array_equal(np.asarray(out.PredInstance_SATv2), inst)
     assert np.asarray(out.PredInstance_SATv2).min() >= 0
@@ -233,3 +233,80 @@ def test_no_gpu_is_refused(tmp_path, monkeypatch):
     src = write(tmp_path / "f.laz", forest(n_trees=1))
     rc, las, rows = run(tmp_path, src)
     assert rc == 3 and las is None
+
+
+# --- streaming read/write (1.0.1): same values as the whole-file path of 1.0.0 -------------------------------------
+
+def _released_write(src, inst, sem, scores, a, dst):
+    """The 1.0.0 write path: whole file in memory, LasData.write."""
+    las = laspy.read(src)
+    for name, typ in ((a.instance_dim, np.uint32), (a.semantic_dim, np.uint8), (a.score_dim, np.float32)):
+        extra = {d.name: d for d in las.point_format.extra_dimensions}
+        if name in extra and extra[name].dtype != np.dtype(typ):
+            las.remove_extra_dims([name]); extra.pop(name)
+        if name not in extra:
+            las.add_extra_dim(laspy.ExtraBytesParams(name=name, type=typ))
+    las[a.instance_dim] = inst.astype(np.uint32)
+    las[a.semantic_dim] = sem.astype(np.uint8)
+    las[a.score_dim] = cli.point_scores(inst, scores)
+    las.header.vlrs = type(las.header.vlrs)([v for v in las.header.vlrs if v.user_id != "copc"])
+    if las.evlrs:
+        las.evlrs = type(las.evlrs)([v for v in las.evlrs if v.user_id != "copc"])
+    las.write(dst)
+    from segmentanytreev2.predict import tree_table
+    return tree_table(np.c_[las.x, las.y, las.z], inst, scores)
+
+
+@pytest.mark.parametrize("case", ["plain", "crs_extras_replace", "pdrf1", "copc"])
+def test_streamed_output_equals_whole_file(tmp_path, monkeypatch, case):
+    monkeypatch.setattr(cli, "CHUNK", 777)     # many chunks, uneven last chunk
+    rng = np.random.default_rng(1)
+    if case == "copc":
+        src = Path(__file__).with_name("testdata") / "tiny.copc.laz"
+        n = 3000
+    else:
+        n = 5000
+        xyz = forest(n_trees=6, pts_per_tree=500, ground=2000)[:n]
+        n = len(xyz)
+        kw = dict(plain={}, crs_extras_replace=dict(crs=True, offset=(500000.0, 5300000.0, 300.0),
+                                                     extras={"PredSemantic_SATv2": np.uint16, "keep_me": np.int16}),
+                  pdrf1=dict(pdrf=1))[case]
+        src = write(tmp_path / f"{case}.laz", xyz, **kw)
+    inst = rng.integers(0, 9, n)
+    sem = rng.integers(0, 3, n).astype(np.uint8)
+    scores = np.r_[0.0, rng.uniform(0, 1, 8)]
+    a = cli.parse_args(["--dataset-path", str(src), "--output-dir", str(tmp_path / "out")])
+    header, coord = cli.read_coords(src)
+    ref = laspy.read(src)
+    xyz_ref = np.column_stack([np.asarray(ref.x), np.asarray(ref.y), np.asarray(ref.z)]).astype(np.float64)
+    np.testing.assert_array_equal(coord, (xyz_ref - xyz_ref.min(0)).astype(np.float32))
+    dst, rows = cli.write_outputs(src, header, inst, sem, scores, a)
+    rows_ref = _released_write(src, inst, sem, scores, a, tmp_path / "ref.laz")
+    assert [{k: str(v) for k, v in r.items()} for r in rows_ref] == \
+        list(csv.DictReader(open(tmp_path / "out" / f"{cli.output_stem(src)}_trees.csv")))
+    assert rows == rows_ref
+    got, exp = laspy.read(dst), laspy.read(tmp_path / "ref.laz")
+    assert list(got.point_format.dimension_names) == list(exp.point_format.dimension_names)
+    for d in exp.point_format.dimension_names:
+        np.testing.assert_array_equal(np.asarray(got[d]), np.asarray(exp[d]), err_msg=d)
+    assert [(v.user_id, v.record_id) for v in got.header.vlrs] == [(v.user_id, v.record_id) for v in exp.header.vlrs]
+    assert got.header.mins.tolist() == exp.header.mins.tolist() and got.header.maxs.tolist() == exp.header.maxs.tolist()
+    assert got.header.point_count == exp.header.point_count
+    # the compressed point data are byte-identical; so is the header except the Extra Bytes VLR min/max fields, which
+    # laspy 2.7 fills from the first point of each write call (metadata only, also wrong in 1.0.0's whole-file write)
+    A, B = (tmp_path / "ref.laz").read_bytes(), dst.read_bytes()
+    off = exp.header.offset_to_point_data
+    assert got.header.offset_to_point_data == off and len(A) == len(B) and A[off:] == B[off:] and A[:227] == B[:227]   # public header block (LAS 1.2 size)
+
+
+def test_tree_stats_equal_tree_table():
+    from segmentanytreev2.predict import TreeStats, tree_table
+    rng = np.random.default_rng(3)
+    n = 20000
+    xyz = np.c_[rng.uniform(0, 50, n), rng.uniform(0, 50, n), np.round(rng.uniform(0, 20, n), 1)]  # many z ties
+    inst = rng.integers(0, 40, n)
+    scores = np.r_[0.0, rng.uniform(0, 1, 39)]
+    st = TreeStats(39)
+    for o in range(0, n, 1234):
+        st.update(xyz[o:o + 1234], inst[o:o + 1234])
+    assert st.rows(scores) == tree_table(xyz, inst, scores)

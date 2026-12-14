@@ -12,7 +12,7 @@ from scipy.spatial import cKDTree
 @dataclass
 class VoxelScene:
     coord: np.ndarray        # (V,3) float32 mean coordinate of the points in each voxel (after center shift)
-    inverse: np.ndarray      # (N,) int64 point -> voxel
+    inverse: np.ndarray      # (N,) int32 point -> voxel (int64 above 2^31 voxels)
     counts: np.ndarray       # (V,) int32 points per voxel
     grid: np.ndarray         # (V,3) int32 integer grid coordinates
     grid_size: float
@@ -31,24 +31,30 @@ def voxelize(coord: np.ndarray, grid_size: float, segment: np.ndarray | None = N
              instance: np.ndarray | None = None, rep: str = "mean") -> VoxelScene:
     """Voxelize a scene. rep='mean' uses the mean point per voxel, rep='first' the first point (GridSample-like)."""
     shift = center_shift(coord)
-    c = coord - shift
-    g = np.floor(c / grid_size).astype(np.int64)
-    g -= g.min(0)
-    dims = g.max(0) + 1
-    key = (g[:, 0] * dims[1] + g[:, 1]) * dims[2] + g[:, 2]
+    N = coord.shape[0]
+    # SATv2-lean: per axis, so only one float32 and one int64 column of N exist at a time; the grid is int32
+    g = np.empty((N, 3), np.int32)
+    for d in range(3):
+        gd = np.floor((coord[:, d] - shift[d]) / grid_size).astype(np.int64)
+        gd -= gd.min()
+        g[:, d] = gd
+        del gd
+    dims = g.max(0).astype(np.int64) + 1
+    key = (g[:, 0].astype(np.int64) * dims[1] + g[:, 1]) * dims[2] + g[:, 2]
     uniq, first_idx, inverse = np.unique(key, return_index=True, return_inverse=True)
-    inverse = inverse.reshape(-1).astype(np.int64)
+    del key
     V = uniq.shape[0]
+    del uniq
+    inverse = inverse.reshape(-1).astype(np.int32 if V < 2 ** 31 else np.int64)
     counts = np.bincount(inverse, minlength=V).astype(np.int32)
     if rep == "mean":
-        vc = np.zeros((V, 3), dtype=np.float64)
+        vc = np.zeros((V, 3), dtype=np.float32)
         for d in range(3):
-            vc[:, d] = np.bincount(inverse, weights=c[:, d], minlength=V)
-        vc /= counts[:, None]
-        vc = vc.astype(np.float32)
+            vc[:, d] = (np.bincount(inverse, weights=coord[:, d] - shift[d], minlength=V) / counts).astype(np.float32)
     else:
-        vc = c[first_idx].astype(np.float32)
-    grid = g[first_idx].astype(np.int32)
+        vc = (coord[first_idx] - shift).astype(np.float32)
+    grid = g[first_idx]
+    del g
     vs = VoxelScene(vc, inverse, counts, grid, grid_size, shift)
     if segment is not None:
         vs.seg_gt = majority_label(inverse, segment - 1, V, n_labels=3)  # shift 1,2,3 -> 0,1,2 ; <=0 -> -1
@@ -71,7 +77,7 @@ def majority_instance(inverse: np.ndarray, instance: np.ndarray, V: int) -> np.n
     valid = instance > 0
     if not valid.any():
         return np.full(V, -1, dtype=np.int32)
-    inv = inverse[valid]
+    inv = inverse[valid].astype(np.int64)
     ins = instance[valid].astype(np.int64)
     key = inv * (ins.max() + 1) + ins
     uk, cnt = np.unique(key, return_counts=True)
@@ -97,13 +103,19 @@ def window_centers(xy: np.ndarray, step: float) -> np.ndarray:
     return np.array([(x, y) for x in xs for y in ys], dtype=np.float32)
 
 
+def voxel_index_dtype(V: int):
+    """SATv2-lean: global voxel indices of window members and candidates are uint32 (half of int64) when they fit."""
+    return np.uint32 if V < 2 ** 32 else np.int64
+
+
 def window_members(vox_xy: np.ndarray, centers: np.ndarray, radius: float, min_voxels: int = 50) -> List[np.ndarray]:
     tree = cKDTree(vox_xy)
+    dt = voxel_index_dtype(vox_xy.shape[0])
     out = []
     for c in centers:
         idx = tree.query_ball_point(c, r=radius)
-        idx = np.asarray(idx, dtype=np.int64)
-        out.append(idx if idx.size >= min_voxels else np.empty(0, dtype=np.int64))
+        idx = np.asarray(idx, dtype=dt)
+        out.append(idx if idx.size >= min_voxels else np.empty(0, dtype=dt))
     return out
 
 
@@ -111,6 +123,7 @@ def iter_window_members(vox_xy: np.ndarray, centers: np.ndarray, radius: float, 
     """SATv2-opt: window_members one centre at a time (same query, same order), for a preparation thread that
     overlaps the GPU work instead of a 16 s search before the first window."""
     tree = cKDTree(vox_xy)
+    dt = voxel_index_dtype(vox_xy.shape[0])
     for c in centers:
-        idx = np.asarray(tree.query_ball_point(c, r=radius), dtype=np.int64)
-        yield idx if idx.size >= min_voxels else np.empty(0, dtype=np.int64)
+        idx = np.asarray(tree.query_ball_point(c, r=radius), dtype=dt)
+        yield idx if idx.size >= min_voxels else np.empty(0, dtype=dt)

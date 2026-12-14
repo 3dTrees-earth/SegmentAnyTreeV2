@@ -63,6 +63,77 @@ def candidate_matrix(idx_list, V: int, stride: int = 1) -> sp.csr_matrix:
     return sp.csr_matrix((np.ones(rows.size, np.float32), (rows, cols)), shape=(len(idx_list), V))
 
 
+def _index_dtype(n: int):
+    return np.int32 if n < 2 ** 31 else np.int64
+
+
+def strided_candidate_matrix(idx_list, V: int, stride: int = 1, chunk: int = 20000) -> sp.csr_matrix:
+    """SATv2-lean: candidate_matrix built chunk by chunk (no full concatenation of all candidate voxels), with
+    32-bit column indices when they fit. Same entries as candidate_matrix(idx_list, V, stride)."""
+    n = len(idx_list)
+    sizes = np.empty(n, np.int64)
+    for k, a in enumerate(idx_list):
+        sizes[k] = a.size if stride == 1 else int(np.count_nonzero((a % stride) == 0))
+    indptr = np.zeros(n + 1, np.int64)
+    np.cumsum(sizes, out=indptr[1:])
+    nnz = int(indptr[-1])
+    it = _index_dtype(max(V, nnz))
+    cols = np.empty(nnz, it)
+    for a0 in range(0, n, chunk):
+        a1 = min(n, a0 + chunk)
+        part = np.concatenate(idx_list[a0:a1]) if a1 > a0 else np.zeros(0, np.int64)
+        if stride > 1:
+            part = part[(part % stride) == 0]
+        cols[indptr[a0]:indptr[a1]] = part
+    return sp.csr_matrix((np.ones(nnz, np.float32), cols, indptr.astype(it)), shape=(n, V))
+
+
+def _band_consensus(C, size, win, wx, radius, tau, tau_keep, threads, group_rows=20000, sub_rows=500):
+    """SATv2-lean: the candidate overlaps C @ C.T in groups of rows, each against the band of candidates whose window
+    centre is within 2 * radius in x (a pair outside it shares no voxel); the band is transposed once per group and
+    its rows are multiplied in small sub-blocks in threads. Returns the supporting-window keys of consensus and, for
+    fusion, only the overlaps with IoU >= tau_keep (the clustering never reads lower ones). Same overlap counts as
+    the full product; memory follows the band and the sub-blocks, not the tile."""
+    from concurrent.futures import ThreadPoolExecutor
+    n = C.shape[0]
+    W = win.max() + 1
+    reach = 2.0 * radius + 1e-3
+    keys, ki, kj, kd = [], [], [], []
+
+    def sub(args):
+        a, b, lo, CTb = args
+        inter = (C[a:b] @ CTb).tocoo()
+        i = inter.row.astype(np.int64) + a
+        j = inter.col.astype(np.int64) + lo
+        it = inter.data
+        del inter
+        union = size[i] + size[j] - it
+        iou = it / np.maximum(union, 1)
+        good = (iou >= tau) & (win[i] != win[j])
+        key = np.unique(i[good] * W + win[j[good]])
+        keep = iou >= tau_keep
+        return key, i[keep], j[keep], it[keep]
+
+    with ThreadPoolExecutor(threads) as ex:
+        for g0 in range(0, n, group_rows):
+            g1 = min(n, g0 + group_rows)
+            lo = int(np.searchsorted(wx, wx[g0] - reach, side="left"))
+            hi = int(np.searchsorted(wx, wx[g1 - 1] + reach, side="right"))
+            CTb = C[lo:hi].T.tocsr()
+            for key, i, j, it in ex.map(sub, [(a, min(g1, a + sub_rows), lo, CTb) for a in range(g0, g1, sub_rows)]):
+                keys.append(key); ki.append(i); kj.append(j); kd.append(it)
+            del CTb
+    key = np.concatenate(keys) if keys else np.zeros(0, np.int64)
+    it_ = _index_dtype(n)
+    keep_m = sp.csr_matrix((np.concatenate(kd), (np.concatenate(ki).astype(it_), np.concatenate(kj).astype(it_))),
+                           shape=(n, n))
+    return key, keep_m
+
+
+_LEAN = os.environ.get("SATV2_LEAN", "1") == "1"   # SATv2-lean: band-wise overlaps, thresholded overlap cache
+TAU_KEEP = 0.5 - 1e-3   # overlaps kept for fusion: every clustering IoU threshold used (tau = 0.5) is above this
+
+
 def consensus(cands: List[WindowCandidates], V: int, vox_xyz: np.ndarray, centers: np.ndarray, radius: float,
               tau: float = 0.5, stride: int = 2):
     idx_list, win, score = flatten(cands, views=True)
@@ -70,23 +141,34 @@ def consensus(cands: List[WindowCandidates], V: int, vox_xyz: np.ndarray, center
     n = len(idx_list)
     if n == 0:
         return np.zeros(0, np.float32), win, score
-    C = candidate_matrix(idx_list, V, stride)
-    size = np.asarray(C.sum(1)).ravel()
-    if _FAST and n > 2000:
-        inter = _threaded_gram(C)   # SATv2-opt: integer counts, exact in any order
+    wx = centers[win // 100, 0] if centers is not None and len(centers) else None
+    if _FAST and _LEAN and wx is not None and np.all(np.diff(wx) >= 0):
+        C = strided_candidate_matrix(idx_list, V, stride)
+        size = np.asarray(C.sum(1)).ravel()
+        threads = int(os.environ.get("SATV2_OPT_THREADS", "8"))
+        key, keep_m = _band_consensus(C, size, win, wx, radius, tau, min(TAU_KEEP, tau), threads)
+        del C
+        LAST_OVERLAP.clear(); LAST_OVERLAP.update(inter=keep_m, size=size, n=n, stride=stride,
+                                                  tau_keep=min(TAU_KEEP, tau))
+        support = np.bincount(key // (win.max() + 1), minlength=n).astype(np.float32) + 1.0  # + own window
     else:
-        inter = (C @ C.T)
-    if _FAST:
-        LAST_OVERLAP.clear(); LAST_OVERLAP.update(inter=inter.tocsr(), size=size, n=n, stride=stride)
-    inter = inter.tocoo()
-    i, j, it = inter.row, inter.col, inter.data
-    union = size[i] + size[j] - it
-    iou = it / np.maximum(union, 1)
-    good = (iou >= tau) & (win[i] != win[j])
-    # distinct supporting windows per candidate
-    key = i[good].astype(np.int64) * (win.max() + 1) + win[j[good]]
-    key = np.unique(key)
-    support = np.bincount(key // (win.max() + 1), minlength=n).astype(np.float32) + 1.0  # + own window
+        C = candidate_matrix(idx_list, V, stride)
+        size = np.asarray(C.sum(1)).ravel()
+        if _FAST and n > 2000:
+            inter = _threaded_gram(C)   # SATv2-opt: integer counts, exact in any order
+        else:
+            inter = (C @ C.T)
+        if _FAST:
+            LAST_OVERLAP.clear(); LAST_OVERLAP.update(inter=inter.tocsr(), size=size, n=n, stride=stride, tau_keep=0.0)
+        inter = inter.tocoo()
+        i, j, it = inter.row, inter.col, inter.data
+        union = size[i] + size[j] - it
+        iou = it / np.maximum(union, 1)
+        good = (iou >= tau) & (win[i] != win[j])
+        # distinct supporting windows per candidate
+        key = i[good].astype(np.int64) * (win.max() + 1) + win[j[good]]
+        key = np.unique(key)
+        support = np.bincount(key // (win.max() + 1), minlength=n).astype(np.float32) + 1.0  # + own window
     # windows covering the centroid
     cen = np.stack([vox_xyz[a, :2].mean(0) for a in idx_list])
     from scipy.spatial import cKDTree

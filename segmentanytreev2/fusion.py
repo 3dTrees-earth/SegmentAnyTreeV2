@@ -81,7 +81,8 @@ def build_hypotheses(cands, V, vox_xyz, rank, step, radius, p: FusionParams, cac
         idx_l, view, r = _filtered(cands, rank, p)
         from segmentanytreev2 import rank as _rank
         ov = _rank.LAST_OVERLAP
-        if idx_l and _rank._FAST and ov.get("stride") == stride and ov.get("n") == sum(len(wc.idx) for wc in cands):
+        if idx_l and _rank._FAST and ov.get("stride") == stride and ov.get("n") == sum(len(wc.idx) for wc in cands) \
+                and ov.get("tau_keep", 0.0) <= p.tau:
             # SATv2-opt: the filtered candidates' overlaps are a sub-matrix of the consensus overlaps (same stride)
             f = np.asarray(_filtered.flat, np.int64)
             P = ov["inter"][f][:, f].tocsr()

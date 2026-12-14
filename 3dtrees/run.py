@@ -66,46 +66,98 @@ def output_stem(src: Path) -> str:
     return stem[:-5] if stem.lower().endswith(".copc") else stem
 
 
-def drop_copc(las) -> bool:
-    """COPC input (a LAZ 1.4 file with an octree index): the output is written as plain LAZ with the same points in
-    the same order, so the COPC info VLR and hierarchy EVLR, which laspy cannot write, are dropped. True if any was."""
-    before = len(las.header.vlrs) + len(las.evlrs or [])
-    las.header.vlrs = type(las.header.vlrs)([v for v in las.header.vlrs if v.user_id != "copc"])
-    if las.evlrs:
-        las.evlrs = type(las.evlrs)([v for v in las.evlrs if v.user_id != "copc"])
-    return len(las.header.vlrs) + len(las.evlrs or []) < before
+CHUNK = int(os.environ.get("SATV2_CHUNK_POINTS", "2000000"))   # points per read/write chunk
 
 
-def write_outputs(las, xyz, inst, sem, scores, a, src: Path):
-    """Add the three dimensions to the input points and write <stem>_segmentanytreev2.laz and <stem>_trees.csv.
-    An input dimension of the same name is replaced when its type differs (instance uint32, 0 = no tree;
-    semantic uint8; score float32, -1 = no tree)."""
+def output_header(header, a):
+    """The output header: the input's, with the three dimensions added. An input dimension of the same name is
+    replaced when its type differs (instance uint32, 0 = no tree; semantic uint8; score float32, -1 = no tree).
+    COPC input (a LAZ 1.4 file with an octree index) is written as plain LAZ with the same points in the same order:
+    the COPC info VLR and hierarchy EVLR, which laspy cannot write, are dropped."""
+    import copy
     import laspy
     import numpy as np
-    from segmentanytreev2.predict import tree_table
-    out_dir = Path(a.output_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    extra = {d.name: d for d in las.point_format.extra_dimensions}
+    h = copy.deepcopy(header)
+    extra = {d.name: d for d in h.point_format.extra_dimensions}
     for name, typ in ((a.instance_dim, np.uint32), (a.semantic_dim, np.uint8), (a.score_dim, np.float32)):
         if name in extra and extra[name].dtype != np.dtype(typ):
             print(f"input dimension {name} ({extra[name].dtype}) is replaced by {np.dtype(typ)}", flush=True)
-            las.remove_extra_dims([name])
+            h.remove_extra_dims([name])
             extra.pop(name)
         if name not in extra:
-            las.add_extra_dim(laspy.ExtraBytesParams(name=name, type=typ))
-    las[a.instance_dim] = inst.astype(np.uint32)
-    las[a.semantic_dim] = sem.astype(np.uint8)
-    las[a.score_dim] = point_scores(inst, scores)
+            h.add_extra_dims([laspy.ExtraBytesParams(name=name, type=typ)])
+    before = len(h.vlrs) + len(h.evlrs or [])
+    h.vlrs = type(h.vlrs)([v for v in h.vlrs if v.user_id != "copc"])
+    if h.evlrs:
+        h.evlrs = type(h.evlrs)([v for v in h.evlrs if v.user_id != "copc"])
+    if len(h.vlrs) + len(h.evlrs or []) < before:
+        print("COPC input: the output is written as plain LAZ (same points, same order)", flush=True)
+    return h
+
+
+def read_coords(src: Path):
+    """Stream the input once and return its header and the local float32 coordinates (x, y, z minus their minimum),
+    the same values as (xyz - xyz.min(0)).astype(float32) on the whole file, without holding the points."""
+    import laspy
+    import numpy as np
+    with laspy.open(src) as r:
+        header = r.header
+        raw = np.empty((header.point_count, 3), np.int32)
+        o = 0
+        for pts in r.chunk_iterator(CHUNK):
+            k = len(pts)
+            if o + k > raw.shape[0]:
+                raw = np.concatenate([raw, np.empty((o + k - raw.shape[0], 3), np.int32)])
+            for d, f in enumerate(("X", "Y", "Z")):
+                raw[o:o + k, d] = pts.array[f]
+            o += k
+    raw = raw[:o]
+    coord = np.empty((o, 3), np.float32)
+    for d in range(3):
+        v = raw[:, d] * header.scales[d] + header.offsets[d]     # float64, as laspy's scaled x, y, z
+        if o:
+            coord[:, d] = v - v.min()
+        del v
+    return header, coord
+
+
+def write_outputs(src: Path, header, inst, sem, scores, a):
+    """Stream the input a second time and write <stem>_segmentanytreev2.laz (every input point and attribute plus
+    the three dimensions) and <stem>_trees.csv; only one chunk of points is in memory at a time."""
+    import laspy
+    import numpy as np
+    from segmentanytreev2.predict import TreeStats
+    out_dir = Path(a.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
     stem = output_stem(src)
     dst = out_dir / f"{stem}_segmentanytreev2.laz"
-    if drop_copc(las):
-        print("COPC input: the output is written as plain LAZ (same points, same order)", flush=True)
-    las.write(dst)
-    rows = tree_table(xyz, inst, scores)
+    h = output_header(header, a)
+    table = point_scores(np.arange(len(scores)), scores)
+    stats = TreeStats(len(scores) - 1)
+    with laspy.open(src) as r, open(dst, "wb") as fh:
+        with laspy.LasWriter(fh, h, do_compress=True, closefd=False) as w:
+            o = 0
+            for pts in r.chunk_iterator(CHUNK):
+                k = len(pts)
+                rec = laspy.ScaleAwarePointRecord.zeros(k, header=h)
+                names = set(rec.array.dtype.names)
+                for f in pts.array.dtype.names:
+                    if f in names:
+                        rec.array[f] = pts.array[f]
+                ins = np.asarray(inst[o:o + k])
+                rec[a.instance_dim] = ins.astype(np.uint32)
+                rec[a.semantic_dim] = np.asarray(sem[o:o + k]).astype(np.uint8)
+                rec[a.score_dim] = table[ins.astype(np.int64)]
+                stats.update(np.column_stack([np.asarray(pts.x), np.asarray(pts.y), np.asarray(pts.z)]), ins)
+                w.write_points(rec)
+                o += k
+            if h.version.minor >= 4 and h.evlrs is not None:
+                w.write_evlrs(h.evlrs)
+    rows = stats.rows(scores)
     with open(out_dir / f"{stem}_trees.csv", "w", newline="") as fh:
-        w = csv.DictWriter(fh, fieldnames=["tree_id", "n_points", "top_x", "top_y", "top_z", "base_z", "height_m", "score"])
-        w.writeheader()
-        w.writerows(rows)
+        wr = csv.DictWriter(fh, fieldnames=["tree_id", "n_points", "top_x", "top_y", "top_z", "base_z", "height_m", "score"])
+        wr.writeheader()
+        wr.writerows(rows)
     return dst, rows
 
 
@@ -120,29 +172,28 @@ def main(argv=None) -> int:
     if len({a.instance_dim, a.semantic_dim, a.score_dim}) < 3:
         return refuse(2, "instance, semantic and score dimension names must differ")
 
-    import laspy
     import numpy as np
     import torch
 
     try:
-        las = laspy.read(src)
+        header, coord = read_coords(src)
     except Exception as e:  # noqa: BLE001 - any reader failure is a refusal of the input
         return refuse(2, f"cannot read {src.name}: {type(e).__name__}: {e}")
-    n = len(las.points)
-    standard = set(las.point_format.standard_dimension_names)
+    n = coord.shape[0]
+    standard = set(header.point_format.standard_dimension_names)
     for name in (a.instance_dim, a.semantic_dim, a.score_dim):
         if name in standard:
             return refuse(2, f"dimension name '{name}' is a standard LAS dimension; choose another name")
     if n == 0:   # an empty tile is valid input: write the empty output with the three dimensions, no GPU needed
         print(f"SegmentAnyTreeV2 {VERSION}: {src.name} contains no points; writing an empty output", flush=True)
-        write_outputs(las, np.zeros((0, 3)), np.zeros(0, np.int64), np.zeros(0, np.uint8), np.zeros(1), a, src)
+        write_outputs(src, header, np.zeros(0, np.int64), np.zeros(0, np.uint8), np.zeros(1), a)
         return 0
     if not torch.cuda.is_available():
         return refuse(3, "SegmentAnyTreeV2 needs a CUDA GPU")
 
     from segmentanytreev2.model import flash_supported, load_model
     from segmentanytreev2.pipeline import InferenceSettings
-    from segmentanytreev2.predict import segment_points
+    from segmentanytreev2.predict import segment_coord
 
     t0 = time.time()
     flash = flash_supported() and not a.no_flash
@@ -153,10 +204,10 @@ def main(argv=None) -> int:
     model, _ = load_model(str(REPO / "configs" / "segmentanytreev2_forinstance_v3.py"),
                           str(REPO / "weights" / f"segmentanytreev2_forinstance_{a.weights}.pth"), flash=flash)
     s = InferenceSettings(tta_rot=(0.0, 90.0, 180.0, 270.0) if a.tta else (0.0,))
-    xyz = np.column_stack([np.asarray(las.x), np.asarray(las.y), np.asarray(las.z)]).astype(np.float64)
-    inst, sem, scores = segment_points(model, xyz, s)
+    inst, sem, scores = segment_coord(model, coord, s)
+    del coord
 
-    dst, rows = write_outputs(las, xyz, inst, sem, scores, a, src)
+    dst, rows = write_outputs(src, header, inst, sem, scores, a)
     print(f"{len(rows)} trees, {time.time() - t0:.0f} s, peak GPU memory "
           f"{torch.cuda.max_memory_allocated() / 2 ** 30:.1f} GiB -> {dst.name}", flush=True)
     return 0

@@ -37,23 +37,31 @@ def segment_points(model, xyz: np.ndarray, s: InferenceSettings, verbose: bool =
     """Segment one point cloud. xyz: (N, 3) float64.
     Returns per-point instance ids (0 none, 1..K), semantic classes (0 ground, 1 wood, 2 leaf) and the
     selection score of every tree (index = id)."""
-    t0 = time.time()
     offset = xyz.min(0)
     coord = (xyz - offset).astype(np.float32)       # local coordinates keep full precision in float32
+    return segment_coord(model, coord, s, verbose)
+
+
+def segment_coord(model, coord: np.ndarray, s: InferenceSettings, verbose: bool = True):
+    """segment_points on local float32 coordinates (xyz minus its minimum); the caller may free xyz first."""
+    t0 = time.time()
+    N = coord.shape[0]
     vs = voxelize(coord, s.grid, rep="mean")
     cands, sem_acc, n_win = window_candidates(model, vs, s)
     sem_vox = semantic_from_votes(sem_acc)
+    del sem_acc
     label_vox, rank = fuse(cands, vs, sem_vox, s)
-    inst = label_vox[vs.inverse]
-    sem = sem_vox[vs.inverse].astype(np.uint8)
-    # consecutive tree ids 1..K
-    ids = np.unique(inst[inst > 0])
-    lut = np.zeros(max(int(inst.max()), 0) + 1, np.int32)
+    del cands
+    # consecutive tree ids 1..K, mapped on the voxels before going to the points
+    ids = np.unique(label_vox[label_vox > 0])
+    lut = np.zeros(max(int(label_vox.max()), 0) + 1, np.int32)
     lut[ids] = np.arange(1, ids.size + 1)
-    out = np.where(inst > 0, lut[np.maximum(inst, 0)], 0).astype(np.int32)
+    vox_out = np.where(label_vox > 0, lut[np.maximum(label_vox, 0)], 0).astype(np.int32)
+    out = vox_out[vs.inverse]
+    sem = sem_vox.astype(np.uint8)[vs.inverse]
     scores = np.concatenate([[0.0], rank[ids]]) if ids.size else np.zeros(1)
     if verbose:
-        print(f"  {xyz.shape[0] / 1e6:.2f} M points, {vs.coord.shape[0] / 1e6:.2f} M voxels, {n_win} windows, "
+        print(f"  {N / 1e6:.2f} M points, {vs.coord.shape[0] / 1e6:.2f} M voxels, {n_win} windows, "
               f"{ids.size} trees, {time.time() - t0:.0f} s", flush=True)
     return out, sem, scores
 
@@ -76,6 +84,41 @@ def tree_table(xyz: np.ndarray, inst: np.ndarray, scores: np.ndarray):
                      "top_y": round(float(top[1]), 3), "top_z": round(float(top[2]), 3), "base_z": round(base, 3),
                      "height_m": round(float(top[2]) - base, 3), "score": round(float(scores[t]), 4)})
     return rows
+
+
+class TreeStats:
+    """tree_table built chunk by chunk (points in file order): per tree the point count, the lowest z and the highest
+    point (the last of equal highest z in file order, as the stable sort in tree_table picks). Same rows."""
+
+    def __init__(self, n_trees: int):
+        self.n = np.zeros(n_trees + 1, np.int64)
+        self.zmin = np.full(n_trees + 1, np.inf)
+        self.top = np.full((n_trees + 1, 3), -np.inf)
+
+    def update(self, xyz: np.ndarray, inst: np.ndarray):
+        m = inst > 0
+        if not m.any():
+            return
+        ids, p = inst[m], xyz[m]
+        order = np.lexsort((p[:, 2], ids))
+        ids_s = ids[order]
+        first = np.r_[0, np.flatnonzero(np.diff(ids_s)) + 1]
+        last = np.r_[first[1:] - 1, ids_s.size - 1]
+        t = ids_s[first]
+        self.n[t] += last - first + 1
+        self.zmin[t] = np.minimum(self.zmin[t], p[order[first], 2])
+        top = p[order[last]]
+        new = top[:, 2] >= self.top[t, 2]          # a later chunk wins a tie, as the later point does in tree_table
+        self.top[t[new]] = top[new]
+
+    def rows(self, scores: np.ndarray):
+        rows = []
+        for t in np.flatnonzero(self.n):
+            top = self.top[t]; base = float(self.zmin[t])
+            rows.append({"tree_id": int(t), "n_points": int(self.n[t]), "top_x": round(float(top[0]), 3),
+                         "top_y": round(float(top[1]), 3), "top_z": round(float(top[2]), 3), "base_z": round(base, 3),
+                         "height_m": round(float(top[2]) - base, 3), "score": round(float(scores[t]), 4)})
+        return rows
 
 
 def collect_inputs(inputs):
