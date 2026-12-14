@@ -25,7 +25,7 @@ os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 REPO = Path(os.environ.get("SATV2_REPO", "/opt/segmentanytreev2"))
 sys.path.insert(0, str(REPO))
 
-VERSION = "2.0.0"
+VERSION = "1.0.0"
 UPSTREAM = "SmartForest-no/SegmentAnyTreeV2@40f82a8"
 NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,31}\Z")
 

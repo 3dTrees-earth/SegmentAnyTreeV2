@@ -1,6 +1,6 @@
 > **3Dtrees fork.** This is the [3Dtrees](https://3dtrees.earth) fork of
 > [SmartForest-no/SegmentAnyTreeV2](https://github.com/SmartForest-no/SegmentAnyTreeV2) (NIBIO, MIT licence), used as
-> the 3Dtrees tool **SegmentAnyTree v2.0.0**. The model, weights and results are the authors'; please cite their paper
+> the 3Dtrees tool **SegmentAnyTreeV2 1.0.0**. The model, weights and results are the authors'; please cite their paper
 > (below). What the fork adds:
 >
 > - **Same model, faster and smaller.** Inference runs the same weights, architecture and per-layer math, but about
@@ -22,7 +22,7 @@
 >   included, built on each release. Galaxy and Apptainer use this Docker image directly.
 >
 > ```bash
-> docker run --gpus all -v $PWD:/data ghcr.io/3dtrees-earth/segmentanytreev2:2.0.0 \
+> docker run --gpus all -v $PWD:/data ghcr.io/3dtrees-earth/segmentanytreev2:1.0.0 \
 >     python /src/run.py --dataset-path /data/plot.laz --output-dir /data/out    # --weights v2, --tta
 > ```
 >
