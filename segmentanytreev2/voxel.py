@@ -28,8 +28,9 @@ def center_shift(coord: np.ndarray) -> np.ndarray:
 
 
 def voxelize(coord: np.ndarray, grid_size: float, segment: np.ndarray | None = None,
-             instance: np.ndarray | None = None, rep: str = "mean") -> VoxelScene:
-    """Voxelize a scene. rep='mean' uses the mean point per voxel, rep='first' the first point (GridSample-like)."""
+             instance: np.ndarray | None = None, rep: str = "mean", keep_grid: bool = True) -> VoxelScene:
+    """Voxelize a scene. rep='mean' uses the mean point per voxel, rep='first' the first point (GridSample-like).
+    keep_grid=False (inference) leaves VoxelScene.grid None."""
     shift = center_shift(coord)
     N = coord.shape[0]
     # SATv2-lean: per axis, so only one float32 and one int64 column of N exist at a time; the grid is int32
@@ -53,7 +54,7 @@ def voxelize(coord: np.ndarray, grid_size: float, segment: np.ndarray | None = N
             vc[:, d] = (np.bincount(inverse, weights=coord[:, d] - shift[d], minlength=V) / counts).astype(np.float32)
     else:
         vc = (coord[first_idx] - shift).astype(np.float32)
-    grid = g[first_idx]
+    grid = g[first_idx] if keep_grid else None
     del g
     vs = VoxelScene(vc, inverse, counts, grid, grid_size, shift)
     if segment is not None:

@@ -18,6 +18,7 @@ import numpy as np
 import scipy.sparse as sp
 from scipy.spatial import cKDTree
 
+from segmentanytreev2.candstore import as_candidate_idx
 from segmentanytreev2.postprocess import WindowCandidates
 from segmentanytreev2.voxel import window_centers
 
@@ -46,22 +47,31 @@ class FusionParams:
 
 
 def _filtered(cands, rank, p):
-    idx_l, view_l, r_l = [], [], []
-    _filtered.flat = []   # SATv2-opt: flat candidate index of every kept candidate
+    """Candidates passing the confidence, boundary and ground filters: their voxel lists (no array is read when the
+    candidates are in a CandidateStore), views and ranks."""
+    view_l, r_l, flat = [], [], []
     k = 0
     for wc in cands:
-        for j, a in enumerate(wc.idx):
+        for j in range(len(wc.idx)):
             ok = wc.score[j] >= p.conf_thr and not (p.boundary_filter and wc.near_boundary[j])
             if ok and p.ground_filter and np.isfinite(wc.ground_zdiff[j]):
                 if wc.ground_zdiff[j] > p.ground_ratio * wc.tree_height[j] or wc.tree_height[j] < p.min_tree_height:
                     ok = False
             if ok:
-                idx_l.append(a); view_l.append(wc.window_id); r_l.append(rank[k]); _filtered.flat.append(k)
+                view_l.append(wc.window_id); r_l.append(rank[k]); flat.append(k)
             k += 1
+    _filtered.flat = flat   # SATv2-opt: flat candidate index of every kept candidate
+    stored = as_candidate_idx(cands)
+    if stored is not None:
+        idx_l = stored[np.asarray(flat, np.int64)]
+    else:
+        all_idx = [a for wc in cands for a in wc.idx]
+        idx_l = [all_idx[f] for f in flat]
     return idx_l, np.asarray(view_l), np.asarray(r_l, np.float32)
 
 
 def _pairwise(idx_l, V, stride):
+    idx_l = list(idx_l)
     n = len(idx_l)
     rows = np.concatenate([np.full(a.size, i, np.int64) for i, a in enumerate(idx_l)])
     cols = np.concatenate(idx_l)

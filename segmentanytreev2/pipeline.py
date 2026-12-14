@@ -26,6 +26,7 @@ from segmentanytreev2.fusion import FusionParams, fuse_and_merge
 from segmentanytreev2.model import predict_window
 from segmentanytreev2.postprocess import WindowCandidates, extract_window_candidates
 from segmentanytreev2.rank import consensus
+from segmentanytreev2.candstore import CandidateStore
 from segmentanytreev2.voxel import VoxelScene, iter_window_members, window_centers, window_members
 
 
@@ -72,6 +73,13 @@ class InferenceSettings:
     boundary_filter: bool = False
 
 
+def _stored(store: CandidateStore, wc):
+    """SATv2-lean: the window's candidates go to the candidate store (disk) as soon as they are extracted."""
+    wc = wc.run() if hasattr(wc, "run") else wc
+    wc.idx = store.put(wc.idx)
+    return wc
+
+
 def rotate_xy(c: np.ndarray, deg: float) -> np.ndarray:
     if deg == 0:
         return c
@@ -95,6 +103,7 @@ def window_candidates(model, vs: VoxelScene, s: InferenceSettings, amp_dtype=tor
     centers = window_centers(vs.coord[:, :2], s.step)
     members = window_members(vs.coord[:, :2], centers, s.radius)
     sem_acc = np.zeros((V, 3), dtype=np.float32)
+    store = CandidateStore(vs.coord)
     cands: List[WindowCandidates] = []
     n_win = 0
     rng = np.random.default_rng(0)
@@ -125,7 +134,9 @@ def window_candidates(model, vs: VoxelScene, s: InferenceSettings, amp_dtype=tor
                 pred["scores"], seg_pred, vs.counts[m], score_min=s.score_min, nms_iou=s.nms_iou,
                 mask_thr=s.mask_thr, boundary_margin=s.boundary_margin, tree_idx=pred.get("tree_idx"))
             if _OVERLAP and hasattr(wc, "run"):
-                wc = _pool().submit(wc.run)   # SATv2-opt: CPU half overlaps the next window's GPU work
+                wc = _pool().submit(_stored, store, wc)   # SATv2-opt: CPU half overlaps the next window's GPU work
+            else:
+                wc = _stored(store, wc)
             cands.append(wc)
             n_win += 1
             del pred, seg_logits
@@ -182,6 +193,7 @@ def _window_candidates_batched(model, vs: VoxelScene, s: InferenceSettings, amp_
     centers = window_centers(vs.coord[:, :2], s.step)
     members = iter_window_members(vs.coord[:, :2], centers, s.radius)   # computed lazily in the prep thread
     sem_acc = np.zeros((V, 3), dtype=np.float32)
+    store = CandidateStore(vs.coord)
     cands: List[WindowCandidates] = []
     n_win = 0
     batches = _batches(_prepared_windows(vs, s, centers, members), _BATCH_VOXELS, _BATCH_MAX)
@@ -206,7 +218,9 @@ def _window_candidates_batched(model, vs: VoxelScene, s: InferenceSettings, amp_
                     pred["scores"], seg_pred, vs.counts[m], score_min=s.score_min, nms_iou=s.nms_iou,
                     mask_thr=s.mask_thr, boundary_margin=s.boundary_margin, tree_idx=pred.get("tree_idx"))
                 if _OVERLAP and hasattr(wc, "run"):
-                    wc = post.submit(wc.run)   # SATv2-opt: CPU half overlaps the next batch's GPU work
+                    wc = post.submit(_stored, store, wc)   # SATv2-opt: CPU half overlaps the next batch's GPU work
+                else:
+                    wc = _stored(store, wc)
                 cands.append(wc)
                 n_win += 1
             del preds

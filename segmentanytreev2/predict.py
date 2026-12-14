@@ -46,7 +46,7 @@ def segment_coord(model, coord: np.ndarray, s: InferenceSettings, verbose: bool 
     """segment_points on local float32 coordinates (xyz minus its minimum); the caller may free xyz first."""
     t0 = time.time()
     N = coord.shape[0]
-    vs = voxelize(coord, s.grid, rep="mean")
+    vs = voxelize(coord, s.grid, rep="mean", keep_grid=False)
     cands, sem_acc, n_win = window_candidates(model, vs, s)
     sem_vox = semantic_from_votes(sem_acc)
     del sem_acc

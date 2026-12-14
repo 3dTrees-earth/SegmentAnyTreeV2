@@ -310,3 +310,21 @@ def test_tree_stats_equal_tree_table():
     for o in range(0, n, 1234):
         st.update(xyz[o:o + 1234], inst[o:o + 1234])
     assert st.rows(scores) == tree_table(xyz, inst, scores)
+
+
+@pytest.mark.parametrize("mode", ["spill", "memory", "released_fusion"])
+def test_lean_paths_give_the_same_output(tmp_path, fake_gpu, monkeypatch, mode):
+    """Candidates on disk, in memory, or the 1.0.0 consensus (full overlap matrix): identical outputs."""
+    import segmentanytreev2.candstore as CS
+    import segmentanytreev2.rank as RK
+    xyz = forest(n_trees=9, spacing=5.0, pts_per_tree=600, ground=4000, seed=4)
+    src = write(tmp_path / "f.laz", xyz)
+    rc, ref, rows_ref = run(tmp_path / "a", src)
+    if mode == "memory":
+        monkeypatch.setattr(CS, "SPILL", False)
+    if mode == "released_fusion":
+        monkeypatch.setattr(RK, "_LEAN", False)
+    rc2, got, rows = run(tmp_path / "b", src)
+    assert rc == rc2 == 0 and rows == rows_ref and len(rows) >= 5
+    for d in ("PredInstance_SATv2", "PredSemantic_SATv2", "PredScore_SATv2"):
+        np.testing.assert_array_equal(np.asarray(got[d]), np.asarray(ref[d]))
