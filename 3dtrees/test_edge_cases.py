@@ -312,7 +312,7 @@ def test_tree_stats_equal_tree_table():
     assert st.rows(scores) == tree_table(xyz, inst, scores)
 
 
-@pytest.mark.parametrize("mode", ["spill", "memory", "released_fusion"])
+@pytest.mark.parametrize("mode", ["spill", "memory", "released_fusion", "small_cells"])
 def test_lean_paths_give_the_same_output(tmp_path, fake_gpu, monkeypatch, mode):
     """Candidates on disk, in memory, or the 1.0.0 consensus (full overlap matrix): identical outputs."""
     import segmentanytreev2.candstore as CS
@@ -324,6 +324,8 @@ def test_lean_paths_give_the_same_output(tmp_path, fake_gpu, monkeypatch, mode):
         monkeypatch.setattr(CS, "SPILL", False)
     if mode == "released_fusion":
         monkeypatch.setattr(RK, "_LEAN", False)
+    if mode == "small_cells":      # one window per consensus block: every partner crosses a block boundary
+        monkeypatch.setattr(RK, "CELL", 3.0)
     rc2, got, rows = run(tmp_path / "b", src)
     assert rc == rc2 == 0 and rows == rows_ref and len(rows) >= 5
     for d in ("PredInstance_SATv2", "PredSemantic_SATv2", "PredScore_SATv2"):

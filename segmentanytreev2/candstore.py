@@ -8,7 +8,7 @@ disk; large ones are not limited by RAM.
 
 CandidateIdx is the list of candidates' voxel index arrays seen by rank.py and fusion.py: len(), [k] (reads one
 array), slicing and integer-array indexing (no reads). Per candidate it also holds what consensus needs from every
-candidate (size at a voxel stride, centroid), computed once when the candidate is stored.
+candidate (its voxels at the consensus stride, their number, the centroid), written once when the candidate is stored.
 """
 from __future__ import annotations
 
@@ -88,6 +88,7 @@ class CandidateStore:
 
     def put(self, arrays: Sequence[np.ndarray]) -> "CandidateIdx":
         n = len(arrays)
+        skeys = np.empty(n, np.int64)
         keys = np.empty(n, np.int64)
         sizes = np.empty(n, np.int64)
         ssize = np.empty(n, np.float32)
@@ -95,10 +96,12 @@ class CandidateStore:
         for k, a in enumerate(arrays):
             keys[k] = self.backend.put(a)
             sizes[k] = a.size
-            ssize[k] = np.count_nonzero((a % STRIDE) == 0)
+            sa = a[(a % STRIDE) == 0]
+            skeys[k] = self.backend.put(sa)      # the stride-STRIDE subset read by consensus
+            ssize[k] = sa.size
             if a.size:
                 cen[k] = self.vox_xyz[a, :2].mean(0)   # the expression of rank.consensus
-        return CandidateIdx(self.backend, keys, sizes, ssize, cen)
+        return CandidateIdx(self.backend, keys, sizes, ssize, cen, skeys)
 
     def nbytes(self) -> int:
         return self.backend.nbytes()
@@ -107,17 +110,22 @@ class CandidateStore:
 class CandidateIdx:
     """Sequence of candidate voxel index arrays (uint32) held by a CandidateStore backend."""
 
-    def __init__(self, backend, keys, sizes, strided_size, centroid):
+    def __init__(self, backend, keys, sizes, strided_size, centroid, strided_keys):
         self.backend, self.keys, self.sizes = backend, keys, sizes
-        self.strided_size, self.centroid = strided_size, centroid
+        self.strided_size, self.centroid, self.strided_keys = strided_size, centroid, strided_keys
 
     def __len__(self):
         return int(self.keys.size)
 
     def __getitem__(self, k):
         if isinstance(k, (slice, np.ndarray, list)):
-            return CandidateIdx(self.backend, self.keys[k], self.sizes[k], self.strided_size[k], self.centroid[k])
+            return CandidateIdx(self.backend, self.keys[k], self.sizes[k], self.strided_size[k], self.centroid[k],
+                                self.strided_keys[k])
         return self.backend.get(int(self.keys[k]), int(self.sizes[k]))
+
+    def strided(self, k: int) -> np.ndarray:
+        """Candidate k's voxels at stride STRIDE (a[a % STRIDE == 0]), stored separately."""
+        return self.backend.get(int(self.strided_keys[k]), int(self.strided_size[k]))
 
     def __iter__(self):
         for k in range(len(self)):
@@ -130,7 +138,8 @@ class CandidateIdx:
             raise ValueError("candidates of different stores")
         return CandidateIdx(backend, np.concatenate([p.keys for p in parts]), np.concatenate([p.sizes for p in parts]),
                             np.concatenate([p.strided_size for p in parts]),
-                            np.concatenate([p.centroid for p in parts]).reshape(-1, 2))
+                            np.concatenate([p.centroid for p in parts]).reshape(-1, 2),
+                            np.concatenate([p.strided_keys for p in parts]))
 
 
 def as_candidate_idx(cands) -> "CandidateIdx | None":
