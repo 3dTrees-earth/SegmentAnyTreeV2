@@ -204,8 +204,9 @@ def main(argv=None) -> int:
     model, _ = load_model(str(REPO / "configs" / "segmentanytreev2_forinstance_v3.py"),
                           str(REPO / "weights" / f"segmentanytreev2_forinstance_{a.weights}.pth"), flash=flash)
     s = InferenceSettings(tta_rot=(0.0, 90.0, 180.0, 270.0) if a.tta else (0.0,))
-    inst, sem, scores = segment_coord(model, coord, s)
-    del coord
+    hold = [coord]
+    del coord    # segment_coord holds the only reference and frees the points after voxelizing
+    inst, sem, scores = segment_coord(model, hold.pop(), s)
 
     dst, rows = write_outputs(src, header, inst, sem, scores, a)
     print(f"{len(rows)} trees, {time.time() - t0:.0f} s, peak GPU memory "
